@@ -1,0 +1,166 @@
+"""Binary Ninja adapter: turns BinaryView data into core models and runs the core."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable, Iterable, Iterator
+
+import binaryninja as bn
+
+from .core import config
+from .core.decoding import guess_utf16_encoding, guess_utf32_encoding
+from .core.errors import ParseError
+from .core.harvest import HarvestOptions, HarvestResult, StringBlob, blob_from_bytes, harvest
+from .core.ip_render import describe_ipv4_bytes
+
+__all__ = [
+    "MAX_RANGE_BYTES",
+    "MAX_STRING_BYTES",
+    "blob_from_string_reference",
+    "describe_address",
+    "harvest_range",
+    "harvest_view",
+    "range_blobs",
+    "read_settings",
+    "string_blobs",
+    "string_encoding",
+    "view_name",
+]
+
+#: Longest single string read from the view (longer strings are cut).
+MAX_STRING_BYTES = 1 << 20
+#: Largest selection scanned by :func:`harvest_range`.
+MAX_RANGE_BYTES = 16 << 20
+
+
+def string_encoding(string_type: object, raw: bytes) -> str:
+    """Map a Binary Ninja ``StringType`` (plus the raw bytes, for byte order) to a core encoding."""
+    kinds = bn.StringType
+    if string_type == kinds.Utf16String:
+        return guess_utf16_encoding(raw)
+    if string_type == kinds.Utf32String:
+        return guess_utf32_encoding(raw)
+    if string_type == kinds.Utf8String:
+        return "utf-8"
+    return "latin-1"
+
+
+def blob_from_string_reference(bv: object, ref: object) -> StringBlob | None:
+    """Read the bytes behind a ``StringReference`` and decode them losslessly."""
+    start = int(ref.start)  # type: ignore[attr-defined]
+    length = int(ref.length)  # type: ignore[attr-defined]
+    if start < 0 or length <= 0:
+        return None
+    raw = bytes(bv.read(start, min(length, MAX_STRING_BYTES)))  # type: ignore[attr-defined]
+    if not raw:
+        return None
+    return blob_from_bytes(start, raw, string_encoding(ref.type, raw))  # type: ignore[attr-defined]
+
+
+def string_blobs(bv: object, refs: Iterable[object] | None = None) -> Iterator[StringBlob]:
+    """Yield one :class:`StringBlob` per string Binary Ninja found in the view."""
+    references = bv.get_strings() if refs is None else refs  # type: ignore[attr-defined]
+    for ref in references:
+        blob = blob_from_string_reference(bv, ref)
+        if blob is not None:
+            yield blob
+
+
+def range_blobs(bv: object, address: int, length: int) -> tuple[list[StringBlob], bool]:
+    """Raw scan of ``[address, address + length)``.
+
+    The bytes are viewed as ASCII and as UTF-16LE at both alignments, with
+    non-ASCII characters replaced by NUL. Returns ``(blobs, truncated)``
+    where ``truncated`` means the range exceeded :data:`MAX_RANGE_BYTES`.
+    """
+    if length <= 0:
+        return [], False
+    size = min(length, MAX_RANGE_BYTES)
+    data = bytes(bv.read(address, size))  # type: ignore[attr-defined]
+    blobs = [blob_from_bytes(address, data, "latin-1", ascii_only=True)]
+    if len(data) >= 2:
+        blobs.append(blob_from_bytes(address, data, "utf-16-le", ascii_only=True))
+    if len(data) >= 3:
+        blobs.append(blob_from_bytes(address + 1, data[1:], "utf-16-le", ascii_only=True))
+    return blobs, size < length
+
+
+def harvest_view(
+    bv: object,
+    options: HarvestOptions | None = None,
+    *,
+    should_cancel: Callable[[], bool] | None = None,
+    progress: Callable[[int, int], None] | None = None,
+) -> HarvestResult:
+    """Harvest IOCs from every string in the view; ``progress(done, total)``."""
+    refs = list(bv.get_strings())  # type: ignore[attr-defined]
+    total = len(refs)
+    report = None if progress is None else (lambda done: progress(done, total))
+    return harvest(string_blobs(bv, refs), options, should_cancel=should_cancel, progress=report)
+
+
+def harvest_range(
+    bv: object,
+    address: int,
+    length: int,
+    options: HarvestOptions | None = None,
+    *,
+    should_cancel: Callable[[], bool] | None = None,
+) -> HarvestResult:
+    """Harvest IOCs from a raw byte range (see :func:`range_blobs`).
+
+    Only the first :data:`MAX_RANGE_BYTES` bytes are scanned; the result's
+    ``truncated`` flag refers to the result limit, not to the range.
+    """
+    blobs, _range_cut = range_blobs(bv, address, length)
+    return harvest(blobs, options, should_cancel=should_cancel)
+
+
+def read_settings(
+    view: object = None, settings: object = None
+) -> tuple[HarvestOptions, bool, list[str]]:
+    """Read the plugin settings for ``view``.
+
+    Returns ``(options, defang_report, warnings)``. A setting that cannot be
+    read falls back to its default and adds a warning.
+    """
+    store = bn.Settings() if settings is None else settings
+    warnings: list[str] = []
+
+    def get(getter: str, key: str, default: object) -> object:
+        try:
+            return getattr(store, getter)(key, view)
+        except Exception as exc:  # any failure of the host API means "use the default"
+            warnings.append(f"{key}: could not be read ({exc!r}); using the default")
+            return default
+
+    min_confidence = get("get_double", config.KEY_MIN_CONFIDENCE, config.DEFAULT_MIN_CONFIDENCE)
+    types = get("get_string_list", config.KEY_TYPES, None)
+    include_non_public = get("get_bool", config.KEY_INCLUDE_NON_PUBLIC, False)
+    dedupe = get("get_bool", config.KEY_DEDUPE, True)
+    defang_report = get("get_bool", config.KEY_DEFANG_REPORT, True)
+    options, problems = config.options_from_values(
+        min_confidence=min_confidence,
+        types=types,
+        include_non_public=include_non_public,
+        dedupe=dedupe,
+    )
+    return options, bool(defang_report), warnings + problems
+
+
+def describe_address(bv: object, address: int) -> list[str]:
+    """Interpret the 4 bytes at ``address`` as an IPv4 address and port."""
+    data = bytes(bv.read(address, 4))  # type: ignore[attr-defined]
+    if len(data) < 4:
+        raise ParseError(f"could not read 4 bytes at {address:#x}")
+    return describe_ipv4_bytes(data, address)
+
+
+def view_name(bv: object) -> str:
+    """Base name of the file behind the view, or ``"binary"``."""
+    try:
+        filename = bv.file.filename  # type: ignore[attr-defined]
+    except AttributeError:
+        filename = ""
+    name = os.path.basename(str(filename or ""))
+    return name or "binary"
