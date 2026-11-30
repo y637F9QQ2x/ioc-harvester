@@ -94,7 +94,7 @@ def test_license(manifest):
     license_text = (ROOT / "LICENSE").read_text(encoding="utf-8")
     assert license_text == MIT_TEXT
     assert manifest["license"]["name"] == "MIT"
-    assert manifest["license"]["text"] == MIT_TEXT[len("MIT License\n\n") :].rstrip("\n")
+    assert manifest["license"]["text"] == MIT_TEXT
 
 
 def test_project_files():
