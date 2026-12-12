@@ -105,6 +105,15 @@ def test_harvest_selection(view, settings):
     assert f"Range: {start:#x}-{start + 64:#x}" in text
     assert "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa" in text
     assert "45[.]33" not in text
+    assert "could be read" not in text
+    assert any("scanned 3/3 byte views" in progress for progress in task.progress_history)
+
+
+def test_harvest_selection_notes_a_short_read(view, settings):
+    plugin.harvest_selection(view, BASE, len(TEXT) + 0x100)  # runs past the end of the view
+    text = report_text()
+    assert f"Only {len(TEXT):#x} of {len(TEXT) + 0x100:#x} bytes could be read and were scanned." in text
+    assert "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa" in text
 
 
 def test_harvest_selection_notes_truncation(view, settings, monkeypatch):
@@ -114,6 +123,7 @@ def test_harvest_selection_notes_truncation(view, settings, monkeypatch):
     assert view.read_calls[-1] == (BASE, 16)
     text = report_text()
     assert "Only the first 16 bytes were scanned." in text
+    assert "could be read" not in text  # the cap is not a short read
     assert "Result limit reached" not in text
 
 
@@ -135,6 +145,7 @@ def test_exports_write_files(view, settings, tmp_path, fmt, action, default_name
     bn.ANSWERS["save_filename"].append(str(target))
     task = action(view)
     assert task is not None and task.finished and task.error is None
+    assert any("scanned 5/5 strings" in progress for progress in task.progress_history)
     kind, (prompt, ext, name) = bn.PROMPTS[0]
     assert kind == "save_filename" and name == default_name and ext in ("json", "csv")
     content = target.read_bytes().decode("utf-8")

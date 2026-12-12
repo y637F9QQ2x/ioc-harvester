@@ -114,11 +114,30 @@ def test_domains_valid_tlds():
 
 @pytest.mark.parametrize(
     "text",
-    ["kernel32.dll", "malware.exe", "config.json", "example.invalidtld", "localhost", "foo.local",
+    ["kernel32.dll", "malware.exe", "config.json", "driver.sys", "app.js", "localhost", "foo.local",
+     "example.invalid", "host.test", "printer.lan", "dc01.corp", "box.internal", "name.alt", "x.y2k", "a.b",
      "C:\\temp\\x.zip", "/var/www/x.zip", "a..com", "-bad.com", "under_score.com", "1.2.3.4"],
 )
 def test_domains_rejected(text):
     assert run(x.extract_domains, text) == []
+
+
+def test_hand_written_word_lists_do_not_overlap():
+    from ioc_harvester.core import validators as v
+
+    assert not (x.AMBIGUOUS_TLDS & v.FILE_EXTENSIONS) and not (x.AMBIGUOUS_TLDS & v.NON_PUBLIC_TLDS)
+    assert all(v.is_plausible_tld(tld) for tld in x.AMBIGUOUS_TLDS)
+    assert run(x.extract_domains, "foo.xn--abc- bar.xn--") == []
+
+
+def test_domains_with_uncommon_tlds_get_a_lower_confidence():
+    # No list of delegated TLDs is bundled: any alphabetic TLD can be real, but
+    # code such as Go's runtime.mallocgc looks the same, so it stays below the default 0.4.
+    found = {i.value: i.confidence for i in run(x.extract_domains, "c2.example.newgtld runtime.mallocgc evil.ru")}
+    assert found == {"c2.example.newgtld": 0.35, "runtime.mallocgc": 0.35, "evil.ru": 0.6}
+    assert values(x.extract_domains, "runtime.mallocgc", tlds={"mallocgc"}) == ["runtime.mallocgc"]
+    assert run(x.extract_domains, "runtime.mallocgc", tlds={"mallocgc"})[0].confidence == 0.6
+    assert run(x.extract_all, "runtime.mallocgc", min_confidence=0.4) == []
 
 
 def test_domains_custom_tlds():
@@ -185,11 +204,15 @@ def test_url_hosts():
     assert values(x.extract_urls, "http://evil.com./x") == ["http://evil.com./x"]
     assert values(x.extract_urls, "http://abc.onion/x") == ["http://abc.onion/x"]
     assert values(x.extract_urls, "http://printer.lan/", tlds={"lan"}) == ["http://printer.lan/"]
+    # Any alphabetic TLD is accepted after an explicit scheme; no TLD list is bundled.
+    assert values(x.extract_urls, "http://c2.example.newgtld/x") == ["http://c2.example.newgtld/x"]
+    assert run(x.extract_urls, "http://c2.example.newgtld/x", tlds={"com"}) == []
 
 
 @pytest.mark.parametrize(
     "text",
-    ["http://localhost/x", "http://%s/gate.php", "http://999.1.1.1/", "http://evil.invalidtld/", "http:///x",
+    ["http://localhost/x", "http://%s/gate.php", "http://999.1.1.1/", "http://evil.invalid/", "http://box.local/",
+     "http://update.exe/", "http://evil.c0m/", "http:///x",
      "http://evil.com:99999/", "http://evil.com:8a/", "http://[2001:db8::zz]/", "http://[::1/", "http://a:b:c/",
      "http://@/", "ftp://evil.com/", "http://", "http://[2001:db8::1]:99999/", "http://[2001:db8::1]x/"],
 )
@@ -236,7 +259,8 @@ def test_emails():
 
 @pytest.mark.parametrize(
     "text",
-    ["_CreateFileW@28", "?Foo@@YAXXZ", "user@localhost", "user@host.invalidtld", ".bob@evil.com", "bob.@evil.com",
+    ["_CreateFileW@28", "?Foo@@YAXXZ", "user@localhost", "user@host.invalid", "user@host.local", "user@x.dll",
+     ".bob@evil.com", "bob.@evil.com",
      "bo..b@evil.com", "a" * 65 + "@evil.com", "@evil.com", "bob@", "bob@evil", "bob@-evil.com"],
 )
 def test_emails_rejected(text):
@@ -253,6 +277,8 @@ def test_email_total_length_cap():
 def test_emails_custom_tlds():
     assert values(x.extract_emails, "ops@printer.lan", tlds={"lan"}) == ["ops@printer.lan"]
     assert values(x.extract_emails, "ops@printer.lan") == []
+    assert values(x.extract_emails, "ops@c2.example.newgtld") == ["ops@c2.example.newgtld"]
+    assert values(x.extract_emails, "ops@c2.example.newgtld", tlds={"com"}) == []
 
 
 # --------------------------------------------------------------------------
@@ -421,9 +447,9 @@ def test_windows_path_length_cap():
 
 
 def test_btc_addresses_in_text():
-    text = f"Send 0.5 BTC to {GENESIS} or bitcoin:3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy?amount=1 or {P2WPKH.upper()}."
+    text = f"Send 0.5 BTC to {GENESIS} or bitcoin:3PnzvdS6MCrkAc38HzBF7FBhDZBGqWuXiR?amount=1 or {P2WPKH.upper()}."
     found = run(x.extract_btc_addresses, text)
-    assert [i.value for i in found] == [GENESIS, "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy", P2WPKH]
+    assert [i.value for i in found] == [GENESIS, "3PnzvdS6MCrkAc38HzBF7FBhDZBGqWuXiR", P2WPKH]
     assert all(i.type == "btc_address" and i.confidence == 0.95 for i in found)
 
 
@@ -545,3 +571,101 @@ def test_limit_is_respected(func, text):
 def test_every_type_is_reachable():
     produced = {i.type for i in x.extract_all(MIXED + f" {SHA1_EMPTY} {SHA256_EMPTY}")}
     assert produced == set(IOC_TYPES)
+
+
+# --------------------------------------------------------------------------
+# Windowed scanning (no regex call runs over a whole large text)
+# --------------------------------------------------------------------------
+
+URL_BODY_FILL = x.MAX_URL_BODY - len("evil.com/")
+LONG_DOMAIN = ".".join(["a" * 63] * 3 + ["b" * 57, "com"])
+LONG_DRIVE_PATH = "C:" + ("\\" + "p" * 63) * 15 + "\\" + "q" * 61
+LONG_UNIX_PATH = ("/" + "u" * 63) * 15 + "/" + "v" * 63
+DEEP_REGISTRY_KEY = "HKLM" + "\\k" * 64
+WINDOW_TEXTS = {
+    "url_2048": "get http://evil.com/" + "a" * URL_BODY_FILL + " done",
+    "url_2049": "get http://evil.com/" + "a" * (URL_BODY_FILL + 1) + " done",
+    "drive_path_1024": "run " + LONG_DRIVE_PATH + " now",
+    "unix_path_1024": "cat " + LONG_UNIX_PATH + " now",
+    "domain_253": "see " + LONG_DOMAIN + " and mail ops@" + LONG_DOMAIN + ".",
+    "registry_64": "key " + DEEP_REGISTRY_KEY + " set",
+    "mixed": MIXED + " " + SHA1_EMPTY + " " + SHA256_EMPTY + " " + P2WPKH,
+}
+
+
+def test_crafted_texts_reach_their_limits():
+    assert values(x.extract_urls, WINDOW_TEXTS["url_2048"]) == ["http://evil.com/" + "a" * URL_BODY_FILL]
+    assert values(x.extract_urls, WINDOW_TEXTS["url_2049"]) == []
+    assert len(LONG_DRIVE_PATH) == len(LONG_UNIX_PATH) == x.MAX_PATH_LENGTH
+    assert values(x.extract_file_paths, WINDOW_TEXTS["drive_path_1024"]) == [LONG_DRIVE_PATH]
+    assert values(x.extract_file_paths, WINDOW_TEXTS["unix_path_1024"]) == [LONG_UNIX_PATH]
+    assert len(LONG_DOMAIN) == 253 and LONG_DOMAIN in values(x.extract_domains, WINDOW_TEXTS["domain_253"])
+    assert values(x.extract_registry_keys, WINDOW_TEXTS["registry_64"]) == [
+        "HKEY_LOCAL_MACHINE" + "\\k" * x.MAX_SEGMENTS
+    ]
+
+
+@pytest.mark.parametrize("window", [1, 7, 64, 4096])
+def test_windowed_scan_equals_one_unbounded_scan(window, monkeypatch):
+    # Every text is shorter than the default window, so the default is one unbounded call per pattern.
+    texts = list(WINDOW_TEXTS.values())
+    if window > 1:
+        # Long enough to cross several windows, with matches straddling the boundaries.
+        texts.append(" | ".join(WINDOW_TEXTS.values()) + " " + " ".join(f"{n % 256}.8.{n % 7}.9" for n in range(300)))
+    expected = [x.extract_all(text) for text in texts]
+    monkeypatch.setattr(x, "SCAN_WINDOW", window)
+    for text, before in zip(texts, expected):
+        assert run(x.extract_all, text) == before
+
+
+class _RecordingPattern:
+    """Stands in for a compiled pattern and records the span of every scanning call."""
+
+    def __init__(self, pattern, calls):
+        self._pattern = pattern
+        self._calls = calls
+
+    def _span(self, string, pos, endpos):
+        end = len(string) if endpos is None else min(endpos, len(string))
+        self._calls.append(end - pos)
+
+    def finditer(self, string, pos=0, endpos=None):
+        self._span(string, pos, endpos)
+        return self._pattern.finditer(string, pos, len(string) if endpos is None else endpos)
+
+    def search(self, string, pos=0, endpos=None):
+        self._span(string, pos, endpos)
+        return self._pattern.search(string, pos, len(string) if endpos is None else endpos)
+
+    def match(self, string, pos=0, endpos=None):
+        # Anchored at pos: the pattern's own length bounds the work, not endpos.
+        return self._pattern.match(string, pos, len(string) if endpos is None else endpos)
+
+
+def test_no_regex_call_spans_more_than_one_window(monkeypatch):
+    chunk = (MIXED + " ") * 3 + "x" * 99_000
+    # Enough chunks for more than three full windows, so the scan crosses several window boundaries.
+    text = chunk * (3 * x.SCAN_WINDOW // len(chunk) + 2)
+    assert len(text) > 3 * x.SCAN_WINDOW
+    expected = x.extract_all(text)
+    calls: list[int] = []
+    patterns = [name for name, value in vars(x).items() if isinstance(value, type(x._IPV4_RE))]
+    assert len(patterns) >= 15
+    for name in patterns:
+        monkeypatch.setattr(x, name, _RecordingPattern(getattr(x, name), calls))
+    assert x.extract_all(text) == expected
+    assert calls and max(calls) <= x.SCAN_WINDOW + x._SCAN_REACH
+    # The text really was split: some calls scanned a full window plus its reach.
+    assert x.SCAN_WINDOW + x._SCAN_REACH in calls
+
+
+def test_ipv6_runs_are_bounded():
+    assert run(x.extract_ipv6, "a:" * 2500) == []
+    assert run(x.extract_ipv6, "1:" * 2500 + "1") == []
+    found = run(x.extract_ipv6, "." * 10 + "::1")
+    assert [(i.value, i.offset) for i in found] == [("::1", 10)]
+    assert values(x.extract_ipv6, "." * 4000 + "::1") == ["::1"]
+    # Documented change: a match is capped at 4096 characters so that a windowed scan
+    # sees all of it. An address preceded by about 4,050 or more dots in the same run
+    # of hex digits, dots and colons is therefore no longer reported.
+    assert run(x.extract_ipv6, "." * 5000 + "::1") == []

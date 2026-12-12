@@ -63,6 +63,8 @@ def test_integer_confidence_becomes_float():
         {"confidence": math.inf},
         {"confidence": True},
         {"confidence": "0.5"},
+        {"confidence": 10**400},
+        {"confidence": -(10**400)},
     ],
 )
 def test_invalid_fields_raise_parse_error(overrides):
@@ -136,6 +138,23 @@ def test_validate_confidence():
     for bad in (None, "1", True, -1, 2, math.nan):
         with pytest.raises(ParseError):
             validate_confidence(bad)
+
+
+@pytest.mark.parametrize("huge", [10**400, -(10**400)], ids=["positive", "negative"])
+def test_ints_beyond_the_float_range_raise_parse_error(huge):
+    from ioc_harvester.core.extractors import extract_all
+    from ioc_harvester.core.harvest import HarvestOptions
+
+    with pytest.raises(ParseError):
+        validate_confidence(huge)
+    with pytest.raises(ParseError):
+        make(confidence=huge)
+    with pytest.raises(ParseError):
+        IOC.from_dict({"type": "ipv4", "value": "8.8.8.8", "offset": 0, "confidence": huge, "raw": "8.8.8.8"})
+    with pytest.raises(ParseError):
+        HarvestOptions(min_confidence=huge)
+    with pytest.raises(ParseError):
+        extract_all("x", min_confidence=huge)
 
 
 def test_normalize_types():

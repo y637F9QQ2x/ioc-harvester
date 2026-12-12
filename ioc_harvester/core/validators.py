@@ -2,28 +2,30 @@
 
 All parsers are bounds-checked and raise only :class:`ParseError`; the ``is_*``
 predicates never raise and return False for malformed or non-string input.
+Everything here is written from the public specifications named next to it;
+no list of delegated top-level domains is bundled.
 """
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import itertools
 import re
 from collections.abc import Iterable
+from types import MappingProxyType
 
 from .errors import ParseError
 from .ip_render import int_to_ipv4
-from .tld_data import IANA_TLD_LIST_VERSION, IANA_TLDS
 
 __all__ = [
     "BASE58_ALPHABET",
     "BECH32_CHARSET",
-    "IANA_TLD_LIST_VERSION",
+    "COMMON_TLDS",
+    "FILE_EXTENSIONS",
     "MAX_BASE58_LENGTH",
     "NON_PUBLIC_IPV4_NETWORKS",
+    "NON_PUBLIC_TLDS",
     "SPECIAL_USE_TLDS",
-    "TLD_SET",
     "base58_decode",
     "base58_encode",
     "base58check_decode",
@@ -36,6 +38,8 @@ __all__ = [
     "ipv6_compress",
     "ipv6_to_int",
     "is_btc_address",
+    "is_common_tld",
+    "is_plausible_tld",
     "is_public_ip",
     "is_public_ipv6_int",
     "is_valid_domain",
@@ -50,17 +54,89 @@ __all__ = [
 ]
 
 # --------------------------------------------------------------------------
-# TLDs
+# Top-level domains: syntax rules, no bundled list of delegated TLDs
 # --------------------------------------------------------------------------
 
-#: Special-use names outside the IANA root zone that routinely appear in
-#: malware samples (RFC 7686 Tor onion services).
+#: A label that can end a public host name: 2-63 ASCII letters (RFC 1123
+#: section 2.1 and RFC 3696 section 2: top-level domains are alphabetic) or an
+#: IDNA A-label (RFC 5890: ``xn--`` followed by letters, digits and hyphens,
+#: not ending in a hyphen, 63 characters at most).
+_TLD_SYNTAX_RE = re.compile(r"[a-z]{2,63}|xn--[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?", re.ASCII)
+
+#: Names that never resolve in the public DNS: RFC 6761 (``example``,
+#: ``invalid``, ``localhost``, ``test``), RFC 6762 (``local``), RFC 9476
+#: (``alt``), ``internal`` (reserved by ICANN for private use) and names that
+#: private networks commonly use.
+NON_PUBLIC_TLDS: frozenset[str] = frozenset(
+    {
+        "alt", "corp", "example", "home", "internal", "invalid", "lan", "local",
+        "localdomain", "localhost", "test",
+    }
+)  # fmt: skip
+
+#: Special-use names outside the public DNS that are still reported
+#: (RFC 7686 onion services).
 SPECIAL_USE_TLDS: frozenset[str] = frozenset({"onion"})
 
-#: Bundled TLD set: the IANA root zone list plus :data:`SPECIAL_USE_TLDS`.
-TLD_SET: frozenset[str] = IANA_TLDS | SPECIAL_USE_TLDS
+#: File name extensions that are not used as top-level domains. A name that
+#: ends in one (``kernel32.dll``, ``setup.exe``, ``config.json``) is taken for
+#: a file name, never for a domain. Hand-written for this plugin.
+FILE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        "apk", "asp", "aspx", "bak", "bat", "bin", "bmp", "cer", "cfg", "cgi",
+        "class", "cmd", "conf", "config", "cpl", "cpp", "crt", "cs", "css", "csv",
+        "cxx", "dat", "db", "der", "dex", "dll", "dmp", "doc", "docx", "drv",
+        "dylib", "efi", "elf", "etl", "evtx", "exe", "gif", "go", "gz", "hh",
+        "hpp", "hta", "htm", "html", "hxx", "ico", "img", "inf", "ini", "iso",
+        "jar", "jpeg", "jpg", "js", "jse", "json", "jsp", "ko", "lib", "lnk",
+        "log", "manifest", "mdb", "msi", "msp", "mui", "nib", "obj", "ocx", "odt",
+        "out", "pdb", "pdf", "pem", "pfx", "php", "plist", "png", "ppt", "pptx",
+        "pyc", "pyd", "rb", "reg", "resx", "rst", "rtf", "scr", "sqlite", "svg",
+        "sys", "tar", "tgz", "tif", "tiff", "tmp", "toml", "ts", "tsv", "txt",
+        "vb", "vbe", "vbs", "vhd", "vmdk", "wav", "wsf", "xaml", "xls", "xlsx",
+        "xml", "xz", "yaml", "yml",
+    }
+)  # fmt: skip
+
+#: Generic TLDs that get the full domain confidence: the ones RFC 1591 and
+#: RFC 3172 name, plus a short hand-picked set of widely used generic TLDs.
+#: Two-letter TLDs (the country-code form of RFC 1591) and IDNA TLDs need no
+#: list; any other syntactically valid TLD is reported with a lower confidence.
+COMMON_TLDS: frozenset[str] = frozenset(
+    {
+        "arpa", "com", "edu", "gov", "int", "mil", "net", "org",
+        "asia", "biz", "blog", "buzz", "cloud", "club", "cyou", "digital", "icu",
+        "info", "mobi", "monster", "online", "pro", "shop", "site", "space", "tech",
+        "top", "vip", "website", "xyz",
+    }
+)  # fmt: skip
 
 MAX_TLD_ENTRIES = 100_000
+
+
+def is_plausible_tld(label: object) -> bool:
+    """True when ``label`` can end a public host name.
+
+    It must be 2-63 ASCII letters or an IDNA A-label (``xn--...``), and must
+    not be a non-public name (:data:`NON_PUBLIC_TLDS`) or a file name
+    extension (:data:`FILE_EXTENSIONS`). ``onion`` is accepted. Any case.
+    """
+    if not isinstance(label, str):
+        return False
+    tld = label.lower()
+    if tld in SPECIAL_USE_TLDS:
+        return True
+    if tld in NON_PUBLIC_TLDS or tld in FILE_EXTENSIONS:
+        return False
+    return _TLD_SYNTAX_RE.fullmatch(tld) is not None
+
+
+def is_common_tld(label: object) -> bool:
+    """True for a plausible TLD with two letters, an ``xn--`` form, ``onion`` or one of :data:`COMMON_TLDS`."""
+    if not is_plausible_tld(label):
+        return False
+    tld = label.lower()  # type: ignore[union-attr]
+    return len(tld) == 2 or tld.startswith("xn--") or tld in COMMON_TLDS or tld in SPECIAL_USE_TLDS
 
 
 def _normalize_tld_items(items: tuple[object, ...]) -> frozenset[str]:
@@ -76,19 +152,18 @@ def _normalize_tld_items(items: tuple[object, ...]) -> frozenset[str]:
     return frozenset(result)
 
 
-@functools.lru_cache(maxsize=32)
-def _normalize_frozen_tlds(tlds: frozenset[object]) -> frozenset[str]:
-    return _normalize_tld_items(tuple(tlds))
+def normalize_tlds(tlds: Iterable[str] | None = None) -> frozenset[str] | None:
+    """Return a lowercase, dot-free frozenset of TLDs.
 
-
-def normalize_tlds(tlds: Iterable[str] | None = None) -> frozenset[str]:
-    """Return a lowercase, dot-free frozenset of TLDs. ``None`` means :data:`TLD_SET`."""
-    if tlds is None or tlds is TLD_SET:
-        return TLD_SET
+    ``None`` stays ``None``, which means the default rules of
+    :func:`is_plausible_tld` instead of a fixed set.
+    """
+    if tlds is None:
+        return None
     if isinstance(tlds, (str, bytes, bytearray, memoryview)):
         raise ParseError("tlds must be a collection of strings, not a single string")
     if isinstance(tlds, frozenset):
-        return _normalize_frozen_tlds(tlds)
+        return _normalize_tld_items(tuple(tlds))
     try:
         iterator = iter(tlds)
     except TypeError:
@@ -172,6 +247,7 @@ def ipv4_category(value: int) -> str | None:
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _IPV6_MAX_TEXT = 45
+_ZERO_RUN_RE = re.compile("0{2,}")
 
 
 def _parse_hextet(part: str) -> int:
@@ -180,54 +256,52 @@ def _parse_hextet(part: str) -> int:
     return int(part, 16)
 
 
-def ipv6_to_int(text: str) -> int:
-    """Parse a full or compressed IPv6 address (optionally with a dotted IPv4 tail).
+def _hextets(side: str) -> list[int]:
+    """The 16-bit groups of one side of ``::`` (an empty side has none)."""
+    return [_parse_hextet(piece) for piece in side.split(":")] if side else []
 
+
+def ipv6_to_int(text: str) -> int:
+    """Parse an IPv6 address in one of the text forms of RFC 4291 section 2.2.
+
+    Eight groups of 1-4 hex digits; one ``::`` standing for one or more zero
+    groups; the last 32 bits optionally written as a dotted IPv4 address.
     Zone identifiers (``%eth0``) and prefix lengths are not accepted.
     """
     if not isinstance(text, str):
         raise ParseError("IPv6 address must be a str")
     if not 2 <= len(text) <= _IPV6_MAX_TEXT:
         raise ParseError("IPv6 address has an invalid length")
-    parts = text.split(":")
-    if len(parts) < 3:
-        raise ParseError("IPv6 address needs at least two colons")
-    if "." in parts[-1]:
-        tail = ipv4_to_int(parts.pop())
-        parts.append(f"{(tail >> 16) & 0xFFFF:x}")
-        parts.append(f"{tail & 0xFFFF:x}")
-    if len(parts) > 9:
-        raise ParseError("IPv6 address has too many groups")
-    skip_index = None
-    for index in range(1, len(parts) - 1):
-        if not parts[index]:
-            if skip_index is not None:
-                raise ParseError("IPv6 address has more than one '::'")
-            skip_index = index
-    if skip_index is not None:
-        parts_hi = skip_index
-        parts_lo = len(parts) - skip_index - 1
-        if not parts[0]:
-            parts_hi -= 1
-            if parts_hi:
-                raise ParseError("leading ':' is only allowed as part of '::'")
-        if not parts[-1]:
-            parts_lo -= 1
-            if parts_lo:
-                raise ParseError("trailing ':' is only allowed as part of '::'")
-        parts_skipped = 8 - (parts_hi + parts_lo)
-        if parts_skipped < 1:
-            raise ParseError("IPv6 address has too many groups for '::'")
-    else:
-        if len(parts) != 8:
+    before, gap, after = text.partition("::")
+    if "::" in after:
+        raise ParseError("IPv6 address has more than one '::'")
+    tail_side = after if gap else before
+    embedded: list[int] = []
+    last_colon = tail_side.rfind(":")
+    if "." in tail_side[last_colon + 1 :]:
+        quad = ipv4_to_int(tail_side[last_colon + 1 :])
+        embedded = [quad >> 16, quad & 0xFFFF]
+        tail_side = tail_side[:last_colon] if last_colon >= 0 else ""
+        if last_colon >= 0 and not tail_side:
+            raise ParseError("IPv6 address has an empty group")
+        if gap:
+            after = tail_side
+        else:
+            before = tail_side
+    head = _hextets(before)
+    tail = _hextets(after) + embedded if gap else []
+    if not gap:
+        head += embedded
+        if len(head) != 8:
             raise ParseError("IPv6 address without '::' needs exactly eight groups")
-        parts_hi, parts_lo, parts_skipped = 8, 0, 0
+        zeros = 0
+    else:
+        zeros = 8 - len(head) - len(tail)
+        if zeros < 1:
+            raise ParseError("'::' must stand for at least one zero group")
     value = 0
-    for index in range(parts_hi):
-        value = (value << 16) | _parse_hextet(parts[index])
-    value <<= 16 * parts_skipped
-    for index in range(len(parts) - parts_lo, len(parts)):
-        value = (value << 16) | _parse_hextet(parts[index])
+    for group in head + [0] * zeros + tail:
+        value = (value << 16) | group
     return value
 
 
@@ -247,26 +321,17 @@ def ipv6_compress(value: int) -> str:
     """
     if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 1 << 128:
         raise ParseError("IPv6 value must be an int in [0, 2**128)")
-    if value >> 32 == 0xFFFF:
+    if value >> 32 == 0xFFFF:  # IPv4-mapped (RFC 5952 section 5)
         return "::ffff:" + int_to_ipv4(value & 0xFFFFFFFF)
-    groups = [(value >> (112 - 16 * index)) & 0xFFFF for index in range(8)]
-    best_start, best_len = -1, 0
-    run_start, run_len = -1, 0
-    for index, group in enumerate(groups):
-        if group == 0:
-            if run_len == 0:
-                run_start = index
-            run_len += 1
-            if run_len > best_len:
-                best_start, best_len = run_start, run_len
-        else:
-            run_len = 0
-    hextets = [f"{group:x}" for group in groups]
-    if best_len >= 2:
-        head = ":".join(hextets[:best_start])
-        tail = ":".join(hextets[best_start + best_len :])
-        return f"{head}::{tail}"
-    return ":".join(hextets)
+    words = [f"{(value >> shift) & 0xFFFF:x}" for shift in range(112, -16, -16)]
+    # RFC 5952 4.2: "::" replaces the longest run of two or more zero groups,
+    # the first such run when two are equally long.
+    pattern = "".join("0" if word == "0" else "x" for word in words)
+    runs = list(_ZERO_RUN_RE.finditer(pattern))
+    if not runs:
+        return ":".join(words)
+    longest = max(runs, key=lambda run: len(run.group()))
+    return ":".join(words[: longest.start()]) + "::" + ":".join(words[longest.end() :])
 
 
 def normalize_ipv6(text: str) -> str:
@@ -329,13 +394,20 @@ def is_valid_hostname(name: object) -> bool:
 
 
 def is_valid_domain(name: object, tlds: Iterable[str] | None = None) -> bool:
-    """Host name with at least two labels whose last label is a known TLD."""
+    """Host name with at least two labels whose last label can be a public TLD.
+
+    Without ``tlds`` the last label must pass :func:`is_plausible_tld`; with
+    ``tlds`` it must be one of them.
+    """
     if not is_valid_hostname(name):
         return False
     labels = name.lower().rstrip(".").split(".")  # type: ignore[union-attr]
     if len(labels) < 2:
         return False
-    return labels[-1] in normalize_tlds(tlds)
+    allowed = normalize_tlds(tlds)
+    if allowed is None:
+        return is_plausible_tld(labels[-1])
+    return labels[-1] in allowed
 
 
 # --------------------------------------------------------------------------
@@ -343,7 +415,7 @@ def is_valid_domain(name: object, tlds: Iterable[str] | None = None) -> bool:
 # --------------------------------------------------------------------------
 
 BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-_BASE58_VALUES = {char: index for index, char in enumerate(BASE58_ALPHABET)}
+_BASE58_VALUES = MappingProxyType({char: index for index, char in enumerate(BASE58_ALPHABET)})
 
 #: Hard caps for Base58 input (characters) and output (bytes).
 MAX_BASE58_LENGTH = 512
@@ -421,28 +493,64 @@ def base58check_valid(addr: object) -> bool:
 # --------------------------------------------------------------------------
 # Bech32 / Bech32m (BIP 173 / BIP 350)
 # --------------------------------------------------------------------------
+#
+# The checksum is a BCH code over GF(32). The values of the expanded
+# human-readable part and of the data part are the coefficients of a
+# polynomial with an extra leading coefficient 1, and the checksum is that
+# polynomial modulo the degree-6 generator
+#
+#     g(x) = x^6 + 29 x^5 + 22 x^4 + 20 x^3 + 21 x^2 + 29 x + 18
+#
+# where each 5-bit value is an element of GF(32) = GF(2)[a] / (a^5 + a^3 + 1).
+# A valid string leaves the remainder 1 (Bech32) or 0x2bc830a3 (Bech32m),
+# both read as six 5-bit coefficients.
 
 BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
-_BECH32_VALUES = {char: index for index, char in enumerate(BECH32_CHARSET)}
-_BECH32_CONST = 1
-_BECH32M_CONST = 0x2BC830A3
-_BECH32_GENERATORS = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+_BECH32_VALUES = MappingProxyType({char: index for index, char in enumerate(BECH32_CHARSET)})
 MAX_BECH32_LENGTH = 90
+_CHECKSUM_LENGTH = 6
+_GF32_REDUCTION = 0b101001  # a^5 + a^3 + 1
+#: g(x) without its x^6 term, highest power first.
+_GENERATOR_LOW = (29, 22, 20, 21, 29, 18)
+#: The remainder a valid string leaves, as coefficients (highest power first).
+_RESIDUES = MappingProxyType({"bech32": (0, 0, 0, 0, 0, 1), "bech32m": (21, 28, 16, 12, 5, 3)})
 
 
-def _bech32_polymod(values: Iterable[int]) -> int:
-    checksum = 1
+def _gf32_multiply(a: int, b: int) -> int:
+    """Product of two GF(32) elements: carry-less, then reduced by a^5 + a^3 + 1."""
+    product = 0
+    for bit in range(5):
+        if b >> bit & 1:
+            product ^= a << bit
+    for bit in (8, 7, 6, 5):
+        if product >> bit & 1:
+            product ^= _GF32_REDUCTION << (bit - 5)
+    return product
+
+
+#: ``_SCALED_GENERATOR[k]``: the coefficients of ``k * (g(x) - x^6)``.
+_SCALED_GENERATOR = tuple(tuple(_gf32_multiply(k, c) for c in _GENERATOR_LOW) for k in range(32))
+
+
+def _bech32_remainder(values: Iterable[int]) -> tuple[int, ...]:
+    """Coefficients (highest power first) of ``x^n + v1 x^(n-1) + ... + vn`` modulo g(x)."""
+    remainder = [0, 0, 0, 0, 0, 1]
     for value in values:
-        top = checksum >> 25
-        checksum = ((checksum & 0x1FFFFFF) << 5) ^ value
-        for index, generator in enumerate(_BECH32_GENERATORS):
-            if (top >> index) & 1:
-                checksum ^= generator
-    return checksum
+        lead = remainder[0]
+        remainder = remainder[1:] + [value]
+        if lead:
+            remainder = [mine ^ scaled for mine, scaled in zip(remainder, _SCALED_GENERATOR[lead])]
+    return tuple(remainder)
 
 
-def _bech32_hrp_expand(hrp: str) -> list[int]:
-    return [ord(char) >> 5 for char in hrp] + [0] + [ord(char) & 31 for char in hrp]
+def _hrp_values(hrp: str) -> list[int]:
+    """The human-readable part as the checksum reads it: each character's high bits, 0, then the low bits."""
+    codes = list(hrp.encode("ascii"))
+    return [code // 32 for code in codes] + [0] + [code % 32 for code in codes]
+
+
+def _printable_ascii(text: str) -> bool:
+    return all(33 <= ord(char) <= 126 for char in text)
 
 
 def bech32_decode(bech: str) -> tuple[str, list[int], str]:
@@ -454,71 +562,67 @@ def bech32_decode(bech: str) -> tuple[str, list[int], str]:
         raise ParseError("bech32 input must be a str")
     if len(bech) > MAX_BECH32_LENGTH:
         raise ParseError(f"bech32 input longer than {MAX_BECH32_LENGTH} characters")
-    if any(ord(char) < 33 or ord(char) > 126 for char in bech):
+    if not _printable_ascii(bech):
         raise ParseError("bech32 input contains invalid characters")
-    if bech.lower() != bech and bech.upper() != bech:
+    lowered = bech.lower()
+    if bech != lowered and bech != bech.upper():
         raise ParseError("bech32 input mixes upper and lower case")
-    bech = bech.lower()
-    separator = bech.rfind("1")
-    if separator < 1 or separator + 7 > len(bech):
+    hrp, separator, data_part = lowered.rpartition("1")
+    if not separator or not hrp or len(data_part) < _CHECKSUM_LENGTH:
         raise ParseError("bech32 separator missing or data part too short")
-    hrp = bech[:separator]
     data = []
-    for char in bech[separator + 1 :]:
+    for char in data_part:
         value = _BECH32_VALUES.get(char)
         if value is None:
             raise ParseError(f"invalid bech32 character {char!r}")
         data.append(value)
-    constant = _bech32_polymod(_bech32_hrp_expand(hrp) + data)
-    if constant == _BECH32_CONST:
-        spec = "bech32"
-    elif constant == _BECH32M_CONST:
-        spec = "bech32m"
-    else:
-        raise ParseError("bech32 checksum mismatch")
-    return hrp, data[:-6], spec
+    remainder = _bech32_remainder(_hrp_values(hrp) + data)
+    for spec, residue in _RESIDUES.items():
+        if remainder == residue:
+            return hrp, data[:-_CHECKSUM_LENGTH], spec
+    raise ParseError("bech32 checksum mismatch")
 
 
 def bech32_encode(hrp: str, data: list[int], spec: str = "bech32") -> str:
     """Encode 5-bit groups with a Bech32 (``spec="bech32"``) or Bech32m checksum."""
-    if not isinstance(hrp, str) or not hrp or any(ord(c) < 33 or ord(c) > 126 for c in hrp):
+    if not isinstance(hrp, str) or not hrp or not _printable_ascii(hrp):
         raise ParseError("invalid human-readable part")
-    if spec not in ("bech32", "bech32m"):
+    if spec not in _RESIDUES:
         raise ParseError("spec must be 'bech32' or 'bech32m'")
-    hrp = hrp.lower()
     if not isinstance(data, (list, tuple)) or any(
         isinstance(v, bool) or not isinstance(v, int) or not 0 <= v < 32 for v in data
     ):
         raise ParseError("data must be a sequence of 5-bit integers")
-    if len(hrp) + 1 + len(data) + 6 > MAX_BECH32_LENGTH:
+    hrp = hrp.lower()
+    if len(hrp) + 1 + len(data) + _CHECKSUM_LENGTH > MAX_BECH32_LENGTH:
         raise ParseError("bech32 output would exceed 90 characters")
-    constant = _BECH32_CONST if spec == "bech32" else _BECH32M_CONST
-    values = _bech32_hrp_expand(hrp) + list(data)
-    polymod = _bech32_polymod(values + [0] * 6) ^ constant
-    checksum = [(polymod >> 5 * (5 - index)) & 31 for index in range(6)]
-    return hrp + "1" + "".join(BECH32_CHARSET[d] for d in list(data) + checksum)
+    # Six zero values multiply the polynomial by x^6; adding the difference
+    # between the wanted residue and the remainder makes the string valid.
+    remainder = _bech32_remainder(_hrp_values(hrp) + list(data) + [0] * _CHECKSUM_LENGTH)
+    checksum = [have ^ want for have, want in zip(remainder, _RESIDUES[spec])]
+    return hrp + "1" + "".join(BECH32_CHARSET[value] for value in [*data, *checksum])
 
 
-def _convert_bits(data: Iterable[int], from_bits: int, to_bits: int, pad: bool) -> list[int]:
-    accumulator = 0
-    bits = 0
-    result = []
-    max_value = (1 << to_bits) - 1
-    max_accumulator = (1 << (from_bits + to_bits - 1)) - 1
-    for value in data:
-        if value < 0 or value >> from_bits:
+def _five_bit_groups(data: bytes) -> list[int]:
+    """Bytes as 5-bit groups, most significant bit first, zero-padded at the end."""
+    bits = 8 * len(data)
+    padding = -bits % 5
+    number = int.from_bytes(data, "big") << padding
+    count = (bits + padding) // 5
+    return [number >> (5 * (count - 1 - index)) & 0x1F for index in range(count)]
+
+
+def _bytes_from_groups(groups: list[int]) -> bytes:
+    """5-bit groups back to bytes; BIP 173 allows at most 4 trailing padding bits, all zero."""
+    number = 0
+    for group in groups:
+        if isinstance(group, bool) or not isinstance(group, int) or not 0 <= group < 32:
             raise ParseError("value out of range for bit conversion")
-        accumulator = ((accumulator << from_bits) | value) & max_accumulator
-        bits += from_bits
-        while bits >= to_bits:
-            bits -= to_bits
-            result.append((accumulator >> bits) & max_value)
-    if pad:
-        if bits:
-            result.append((accumulator << (to_bits - bits)) & max_value)
-    elif bits >= from_bits or ((accumulator << (to_bits - bits)) & max_value):
+        number = number << 5 | group
+    spare = 5 * len(groups) % 8
+    if spare > 4 or number & ((1 << spare) - 1):
         raise ParseError("invalid padding in bech32 data")
-    return result
+    return (number >> spare).to_bytes(5 * len(groups) // 8, "big")
 
 
 def segwit_decode(hrp: str, addr: str) -> tuple[int, bytes]:
@@ -534,28 +638,30 @@ def segwit_decode(hrp: str, addr: str) -> tuple[int, bytes]:
     if not data:
         raise ParseError("missing witness version")
     version = data[0]
-    program = _convert_bits(data[1:], 5, 8, False)
-    if not 2 <= len(program) <= 40:
-        raise ParseError("witness program must be 2-40 bytes")
     if version > 16:
         raise ParseError("witness version above 16")
+    program = _bytes_from_groups(data[1:])
+    if not 2 <= len(program) <= 40:
+        raise ParseError("witness program must be 2-40 bytes")
     if version == 0 and len(program) not in (20, 32):
         raise ParseError("v0 witness program must be 20 or 32 bytes")
-    if (version == 0) != (spec == "bech32"):
+    if spec != ("bech32" if version == 0 else "bech32m"):
         raise ParseError("wrong checksum variant for witness version")
-    return version, bytes(program)
+    return version, program
 
 
 def segwit_encode(hrp: str, version: int, program: bytes) -> str:
-    """Encode a SegWit address and verify it decodes back."""
+    """Encode a SegWit address (Bech32 for v0, Bech32m for v1-16)."""
     if isinstance(version, bool) or not isinstance(version, int) or not 0 <= version <= 16:
         raise ParseError("witness version must be 0-16")
     if not isinstance(program, (bytes, bytearray, memoryview)):
         raise ParseError("witness program must be bytes-like")
-    spec = "bech32" if version == 0 else "bech32m"
-    address = bech32_encode(hrp, [version] + _convert_bits(bytes(program), 8, 5, True), spec)
-    segwit_decode(hrp, address)
-    return address
+    raw = bytes(program)
+    if not 2 <= len(raw) <= 40:
+        raise ParseError("witness program must be 2-40 bytes")
+    if version == 0 and len(raw) not in (20, 32):
+        raise ParseError("v0 witness program must be 20 or 32 bytes")
+    return bech32_encode(hrp, [version] + _five_bit_groups(raw), "bech32" if version == 0 else "bech32m")
 
 
 def is_btc_address(addr: object) -> bool:

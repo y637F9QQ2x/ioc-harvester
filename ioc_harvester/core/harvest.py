@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 from .decoding import FIXED_WIDTH, SUPPORTED_ENCODINGS, char_to_byte_offset, decode_bytes, join_surrogates
-from .errors import ParseError
+from .errors import HarvestCancelled, ParseError
 from .extractors import MAX_RESULTS, MAX_TEXT_LENGTH, extract_all
 from .models import IOC, IOC_TYPES, normalize_types, sort_iocs, validate_confidence
 
@@ -86,20 +86,23 @@ class _ByteOffsets:
     UTF-8 is variable-width, so mapping every index from the start of the text
     would cost O(len(text)) per IOC. Byte lengths add up character by
     character, so only the text since the previous index has to be measured.
+    Fixed-width encodings and ASCII-only UTF-8 text (one byte per character;
+    ``surrogateescape`` characters are not ASCII) map by multiplication.
     """
 
     def __init__(self, text: str, encoding: str) -> None:
         self._text = text
         self._encoding = encoding
-        self._direct = encoding in FIXED_WIDTH or text.isascii()
+        width = FIXED_WIDTH.get(encoding)
+        self._width = width if width is not None else (1 if text.isascii() else None)
         self._index = 0
         self._offset = 0
 
     def __call__(self, index: int) -> int:
-        if self._direct:
-            return char_to_byte_offset(self._text, index, self._encoding)
         if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index <= len(self._text):
             raise ParseError("index out of range")
+        if self._width is not None:
+            return index * self._width
         if index < self._index:
             self._index = self._offset = 0  # out of order: measure from the start again
         piece = self._text[self._index : index]
@@ -145,7 +148,9 @@ def harvest(
     ``truncated`` is set when ``options.max_results`` distinct IOCs were found
     and another one turned up, or when one blob alone reached the extractor
     cap (:data:`extractors.MAX_RESULTS`), so the list may be incomplete.
-    ``should_cancel`` and ``progress`` are polled every ``check_every`` blobs.
+    ``should_cancel`` and ``progress`` are polled every ``check_every`` blobs;
+    ``should_cancel`` is also polled inside long blobs (about every 256 Ki
+    characters), so one large blob can be cancelled too.
     """
     opts = HarvestOptions() if options is None else options
     if not isinstance(opts, HarvestOptions):
@@ -166,14 +171,19 @@ def harvest(
             raise ParseError(f"expected StringBlob, got {type(blob).__name__}")
         # Always extract up to the hard cap: options.max_results limits *distinct*
         # results, which only the merge below can count.
-        iocs = extract_all(
-            blob.text,
-            types=opts.types,
-            public_only=opts.public_only,
-            min_confidence=opts.min_confidence,
-            limit=MAX_RESULTS,
-            accept=_first_sightings() if opts.dedupe else None,
-        )
+        try:
+            iocs = extract_all(
+                blob.text,
+                types=opts.types,
+                public_only=opts.public_only,
+                min_confidence=opts.min_confidence,
+                limit=MAX_RESULTS,
+                accept=_first_sightings() if opts.dedupe else None,
+                should_cancel=should_cancel,
+            )
+        except HarvestCancelled:
+            result.cancelled = True
+            break
         result.blobs_scanned += 1
         if len(iocs) >= MAX_RESULTS:
             result.truncated = True  # the scan of this blob stopped at the cap

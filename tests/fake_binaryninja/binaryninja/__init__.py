@@ -139,11 +139,20 @@ _SETTING_TYPES = {"boolean": bool, "number": (int, float), "string": str, "array
 
 
 class Settings:
-    """Shared, dict-backed settings store with schema validation."""
+    """Shared, dict-backed settings store with schema validation.
+
+    ``values`` may hold entries for keys that are not registered (yet), like
+    the values Binary Ninja loads from a user's settings file. A setting
+    registered with ``"aliases"`` (deprecated keys) takes over a value saved
+    under one of its aliases, and reads and writes through an alias reach it,
+    as in Binary Ninja 6.0 (checked headless with a scratch user directory
+    whose settings.json held a value under the old key).
+    """
 
     groups: dict[str, str] = {}
     schema: dict[str, dict[str, Any]] = {}
     values: dict[str, Any] = {}
+    aliases: dict[str, str] = {}
 
     def __init__(self, instance_id: str = "default") -> None:
         self.instance_id = instance_id
@@ -167,15 +176,31 @@ class Settings:
             not isinstance(default, _SETTING_TYPES[kind]) or (kind == "number" and isinstance(default, bool))
         ):
             return False
+        old_keys = props.get("aliases", [])
+        if not isinstance(old_keys, list) or not all(isinstance(old, str) and old for old in old_keys):
+            return False
         if key in Settings.schema:
             return False
         Settings.schema[key] = props
+        for old in old_keys:
+            if old in Settings.schema:
+                continue  # registered in its own right (by an older copy of a plugin)
+            Settings.aliases[old] = key
+            if old in Settings.values:
+                saved = Settings.values.pop(old)
+                Settings.values.setdefault(key, saved)
         return True
 
     def contains(self, key: str) -> bool:
-        return key in Settings.schema
+        # Binary Ninja 6.0 also answers True for an alias of a registered setting.
+        return key in Settings.schema or key in Settings.aliases
+
+    @staticmethod
+    def _resolve(key: str) -> str:
+        return key if key in Settings.schema else Settings.aliases.get(key, key)
 
     def _get(self, key: str, expected: Any) -> Any:
+        key = self._resolve(key)
         if key not in Settings.schema:
             raise KeyError(key)
         value = Settings.values.get(key, Settings.schema[key]["default"])
@@ -199,6 +224,7 @@ class Settings:
         return list(self._get(key, list))
 
     def _set(self, key: str, value: Any) -> bool:
+        key = self._resolve(key)
         if key not in Settings.schema:
             return False
         Settings.values[key] = value
@@ -220,7 +246,7 @@ class Settings:
         return self._set(key, list(value))
 
     def reset(self, key: str, resource: Any = None, scope: Any = None) -> bool:
-        Settings.values.pop(key, None)
+        Settings.values.pop(self._resolve(key), None)
         return True
 
 
@@ -479,6 +505,7 @@ def reset_fake_state() -> None:
     Settings.groups.clear()
     Settings.schema.clear()
     Settings.values.clear()
+    Settings.aliases.clear()
     LOG.clear()
     REPORTS.clear()
     MESSAGES.clear()

@@ -7,6 +7,7 @@ defanging tokens of its own (that is, whenever ``refang(s) == s``).
 from __future__ import annotations
 
 import re
+from types import MappingProxyType
 
 from .errors import ParseError
 
@@ -25,21 +26,23 @@ MAX_DEFANG_LENGTH = 1024 * 1024
 
 _SCHEME_RE = re.compile(r"(?<![A-Za-z0-9])([Hh])([Tt])([Tt])([Pp](?:[Ss])?)(?=://)")
 _DEFANGED_SCHEME_RE = re.compile(r"(?<![A-Za-z0-9])([Hh])([Xx])([Xx])([Pp](?:[Ss])?)(?=://)")
-_REFANG_TOKENS = {
-    "[.]": ".",
-    "(.)": ".",
-    "{.}": ".",
-    "[\\.]": ".",
-    "[dot]": ".",
-    "(dot)": ".",
-    "{dot}": ".",
-    "[:]": ":",
-    "[://]": "://",
-    "[@]": "@",
-    "[at]": "@",
-    "(at)": "@",
-    "{at}": "@",
-}
+_REFANG_TOKENS = MappingProxyType(
+    {
+        "[.]": ".",
+        "(.)": ".",
+        "{.}": ".",
+        "[\\.]": ".",
+        "[dot]": ".",
+        "(dot)": ".",
+        "{dot}": ".",
+        "[:]": ":",
+        "[://]": "://",
+        "[@]": "@",
+        "[at]": "@",
+        "(at)": "@",
+        "{at}": "@",
+    }
+)
 _REFANG_TOKEN_RE = re.compile(
     "|".join(re.escape(token) for token in sorted(_REFANG_TOKENS, key=len, reverse=True)),
     re.IGNORECASE,

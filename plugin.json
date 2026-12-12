@@ -8,7 +8,7 @@
     "python3"
   ],
   "description": "Extract and validate IOCs from binary strings",
-  "longdescription": "",
+  "longdescription": "Extracts indicators of compromise (IOCs) from the strings of a binary, validates them, and shows them in a report or exports them as JSON, CSV or a STIX 2.1 bundle. Everything runs locally; the plugin makes no network connections.\n\n## Features\n\n- Finds http/https URLs, domains, IPv4 and IPv6 addresses, e-mail addresses, MD5/SHA-1/SHA-256 hashes, Bitcoin addresses (Base58Check and Bech32/Bech32m checksums are verified), Windows registry keys and Windows and Unix file paths.\n- Scans every string Binary Ninja found (ASCII, UTF-8, UTF-16, UTF-32), or the raw bytes of a selection as ASCII and UTF-16LE, and gives the exact address of each IOC.\n- Gives each IOC a fixed heuristic confidence; a minimum-confidence setting hides likely false positives such as code identifiers and file names.\n- Defangs URLs, domains, IP addresses and e-mail addresses in the on-screen report; exports are never defanged.\n- Shows the 4 bytes at an address, or an integer you enter, as an IPv4 address in both byte orders and as a port.\n\n## Usage\n\nUse the commands in `Plugins > IOC Harvester`: Harvest IOCs from strings, Harvest IOCs from selection, Export IOCs (JSON, CSV or STIX 2.1 bundle), Decode IPv4 and port at address, and Decode integer as IPv4 and port. Scans run in the background and can be cancelled. Settings are under `Settings > IOC Harvester`.",
   "license": {
     "name": "MIT",
     "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
@@ -19,12 +19,12 @@
     "Windows"
   ],
   "installinstructions": {
-    "Darwin": "",
-    "Linux": "",
-    "Windows": ""
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
   },
   "dependencies": {},
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "Kazuma Matsumoto",
   "minimumbinaryninjaversion": 10601
 }

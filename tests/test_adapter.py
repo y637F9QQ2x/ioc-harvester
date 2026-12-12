@@ -164,16 +164,44 @@ def test_harvest_range_finds_ascii_and_both_utf16_alignments():
 
 def test_range_blobs_edge_cases(monkeypatch):
     view = bn.FakeBinaryView(b"abcdef", start=0x10)
-    assert ad.range_blobs(view, 0x10, 0) == ([], False)
-    blobs, truncated = ad.range_blobs(view, 0x10, 1)
-    assert len(blobs) == 1 and not truncated
-    blobs, truncated = ad.range_blobs(view, 0x10, 2)
-    assert len(blobs) == 2
+    assert ad.range_blobs(view, 0x10, 0) == ([], 0)
+    blobs, read = ad.range_blobs(view, 0x10, 1)
+    assert len(blobs) == 1 and read == 1
+    blobs, read = ad.range_blobs(view, 0x10, 2)
+    assert len(blobs) == 2 and read == 2
+    blobs, read = ad.range_blobs(view, 0x12, 100)  # runs past the end of the view: a short read
+    assert read == 4 and blobs[0].text == "cdef" and len(blobs) == 3
     monkeypatch.setattr(ad, "MAX_RANGE_BYTES", 4)
-    blobs, truncated = ad.range_blobs(view, 0x10, 6)
-    assert truncated and blobs[0].text == "abcd"
+    blobs, read = ad.range_blobs(view, 0x10, 6)
+    assert read == 4 and blobs[0].text == "abcd"
     assert view.read_calls[-1] == (0x10, 4)
     assert not ad.harvest_range(view, 0x10, 6).truncated  # refers to the result limit only
+
+
+def test_harvest_range_reports_progress_per_byte_view():
+    view = bn.FakeBinaryView(b"see 8.8.8.8 now", start=0x10)
+    calls = []
+    result = ad.harvest_range(view, 0x10, 15, progress=lambda done, total: calls.append((done, total)))
+    assert [i.value for i in result.iocs] == ["8.8.8.8"]
+    assert calls[-1] == (3, 3) and (1, 3) in calls
+
+
+def test_harvest_range_cancels_inside_a_view(monkeypatch):
+    from ioc_harvester.core import extractors
+
+    # Small windows and poll intervals stand in for a selection of several MiB.
+    monkeypatch.setattr(extractors, "SCAN_WINDOW", 64)
+    monkeypatch.setattr(extractors, "_POLL_INTERVAL", 64)
+    data = b"a.com 8.8.8.8 " * 300
+    view = bn.FakeBinaryView(data, start=0x10)
+    calls = []
+
+    def cancel_after_first_poll():
+        calls.append(1)
+        return len(calls) > 1
+
+    result = ad.harvest_range(view, 0x10, len(data), should_cancel=cancel_after_first_poll)
+    assert result.cancelled and result.blobs_scanned == 0 and len(calls) == 2
 
 
 def _register_schema():
@@ -246,6 +274,9 @@ def test_describe_address(view):
 def test_view_name():
     assert ad.view_name(bn.FakeBinaryView(b"", filename="/samples/x/mal.exe")) == "mal.exe"
     assert ad.view_name(bn.FakeBinaryView(b"", filename="")) == "binary"
+    # Backslash paths split on every OS (os.path.basename splits them only on Windows).
+    assert ad.view_name(bn.FakeBinaryView(b"", filename="C:\\samples\\mal.exe")) == "mal.exe"
+    assert ad.view_name(bn.FakeBinaryView(b"", filename="C:\\samples\\")) == "samples"
 
     class NoFile:
         pass

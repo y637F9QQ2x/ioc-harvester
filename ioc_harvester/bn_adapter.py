@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable, Iterable, Iterator
 
 import binaryninja as bn
@@ -66,15 +65,17 @@ def string_blobs(bv: object, refs: Iterable[object] | None = None) -> Iterator[S
             yield blob
 
 
-def range_blobs(bv: object, address: int, length: int) -> tuple[list[StringBlob], bool]:
+def range_blobs(bv: object, address: int, length: int) -> tuple[list[StringBlob], int]:
     """Raw scan of ``[address, address + length)``.
 
     The bytes are viewed as ASCII and as UTF-16LE at both alignments, with
-    non-ASCII characters replaced by NUL. Returns ``(blobs, truncated)``
-    where ``truncated`` means the range exceeded :data:`MAX_RANGE_BYTES`.
+    non-ASCII characters replaced by NUL. Returns ``(blobs, bytes_read)``:
+    ``bytes_read`` is the number of bytes read and scanned from ``address``.
+    It is less than ``length`` when the range exceeded :data:`MAX_RANGE_BYTES`
+    or the view could not read all of it (for example past its end).
     """
     if length <= 0:
-        return [], False
+        return [], 0
     size = min(length, MAX_RANGE_BYTES)
     data = bytes(bv.read(address, size))  # type: ignore[attr-defined]
     blobs = [blob_from_bytes(address, data, "latin-1", ascii_only=True)]
@@ -82,7 +83,7 @@ def range_blobs(bv: object, address: int, length: int) -> tuple[list[StringBlob]
         blobs.append(blob_from_bytes(address, data, "utf-16-le", ascii_only=True))
     if len(data) >= 3:
         blobs.append(blob_from_bytes(address + 1, data[1:], "utf-16-le", ascii_only=True))
-    return blobs, size < length
+    return blobs, len(data)
 
 
 def harvest_view(
@@ -106,14 +107,18 @@ def harvest_range(
     options: HarvestOptions | None = None,
     *,
     should_cancel: Callable[[], bool] | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> HarvestResult:
     """Harvest IOCs from a raw byte range (see :func:`range_blobs`).
 
     Only the first :data:`MAX_RANGE_BYTES` bytes are scanned; the result's
     ``truncated`` flag refers to the result limit, not to the range.
+    ``progress(done, total)`` counts the byte views scanned.
     """
-    blobs, _range_cut = range_blobs(bv, address, length)
-    return harvest(blobs, options, should_cancel=should_cancel)
+    blobs, _bytes_read = range_blobs(bv, address, length)
+    total = len(blobs)
+    report = None if progress is None else (lambda done: progress(done, total))
+    return harvest(blobs, options, should_cancel=should_cancel, progress=report, check_every=1)
 
 
 def read_settings(
@@ -123,13 +128,27 @@ def read_settings(
 
     Returns ``(options, defang_report, warnings)``. A setting that cannot be
     read falls back to its default and adds a warning.
+
+    Binary Ninja maps the old keys (``iocHarvester.*``) to the new ones
+    through each setting's ``aliases``. When only the old key is registered
+    (an older copy of the plugin loaded in the same session claimed it), the
+    value is read from the old key, so a saved value is never ignored.
     """
     store = bn.Settings() if settings is None else settings
     warnings: list[str] = []
 
-    def get(getter: str, key: str, default: object) -> object:
+    def registered(key: str, if_unknown: bool) -> bool:
         try:
-            return getattr(store, getter)(key, view)
+            return bool(store.contains(key))  # type: ignore[attr-defined]
+        except Exception:  # a store without contains(), or a host failure
+            return if_unknown
+
+    def get(getter: str, key: str, default: object) -> object:
+        name = key
+        if not registered(key, True) and registered(config.legacy_key(key), False):
+            name = config.legacy_key(key)
+        try:
+            return getattr(store, getter)(name, view)
         except Exception as exc:  # any failure of the host API means "use the default"
             warnings.append(f"{key}: could not be read ({exc!r}); using the default")
             return default
@@ -157,10 +176,14 @@ def describe_address(bv: object, address: int) -> list[str]:
 
 
 def view_name(bv: object) -> str:
-    """Base name of the file behind the view, or ``"binary"``."""
+    """Base name of the file behind the view, or ``"binary"``.
+
+    Both ``/`` and ``\\`` separate path components on every OS, so a Windows
+    path in a database opened on Linux or macOS still yields its base name.
+    """
     try:
         filename = bv.file.filename  # type: ignore[attr-defined]
     except AttributeError:
         filename = ""
-    name = os.path.basename(str(filename or ""))
+    name = str(filename or "").replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
     return name or "binary"

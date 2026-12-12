@@ -6,6 +6,7 @@ results satisfy the extractor invariants.
 
 from __future__ import annotations
 
+import os
 import random
 import time
 
@@ -27,7 +28,7 @@ FRAGMENTS = [
     "`", "|", "<", ">", "?", "#", "=", "&", ";", ",", ".", "!", "*", " ", "\t", "\n", "\r", "\x00", "\x7f", "\x85",
     "\u00e9", "\u4e2d", "\u0661", "\uff11", "\ud800", "\U0001f600", "d41d8cd98f00b204e9800998ecf8427e",
     "da39a3ee5e6b4b0d3255bfef95601890afd80709", "deadbeef", "0123456789abcdef", "ABCDEF",
-    "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy",
+    "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", "3PnzvdS6MCrkAc38HzBF7FBhDZBGqWuXiR",
     "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", "BC1", "bc1", "/etc/passwd", "/tmp/", "\\\\.\\pipe\\",
 ]
 ALPHABET = "abcdefxyzABCDEFXYZ0123456789.:/\\@-_%~+=?#&;, \t\n()[]{}'\"`|<>!*$"
@@ -116,6 +117,29 @@ def test_fuzz_extractor_mutations(name):
     for index in range(ITERATIONS):
         text = mutate(rng, seeds[index % len(seeds)])
         check_results(text, func(text))
+
+
+MUTATION_SEEDS = [
+    "beacon http://update.evil-cdn.xyz:8080/gate.php?id=1 from 45.33.32.156",
+    "fallback [2606:4700:4700::1111]:443 and fe80::1%eth0",
+    "ops@evil-cdn.xyz d41d8cd98f00b204e9800998ecf8427e 1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
+    r"reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v U /d C:\Users\Public\u.exe",
+    r"copy %APPDATA%\a.exe \\10.0.0.5\c$\x.exe /etc/cron.d/x ~/.ssh/id_rsa",
+    "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4 evil.onion README.md",
+]
+
+
+@pytest.mark.parametrize("window", [1, 7, 64, 4096])
+def test_fuzz_windowed_scan_equals_one_unbounded_scan(window, monkeypatch):
+    rng = random.Random(f"window-{window}")
+    texts = [random_text(rng) for _ in range(300)]
+    texts += [mutate(rng, MUTATION_SEEDS[index % len(MUTATION_SEEDS)]) for index in range(300)]
+    # Texts of a few thousand characters cross many small windows (window 1 rescans quadratically: keep few).
+    texts += [" ".join(rng.choice(texts) for _ in range(40)) for _ in range(20 if window > 1 else 3)]
+    expected = [x.extract_all(text) for text in texts]  # shorter than the default window: one call per pattern
+    monkeypatch.setattr(x, "SCAN_WINDOW", window)
+    for text, before in zip(texts, expected):
+        assert x.extract_all(text) == before, text
 
 
 def test_fuzz_extract_all_with_options():
@@ -219,7 +243,16 @@ PATHOLOGICAL = {
     "bech32": "bc1" + "q" * 120000,
     "percent": "%" * 120000,
     "mixed": ("http://a.b/ 1.2.3.4 a@b.c HKLM\\x C:\\y /z/w ::1 " * 3000),
+    # Longer than one scan window (1 Mi characters), so the scan crosses window boundaries.
+    "urls_windowed": "http://" * (x.SCAN_WINDOW // 7 + 2000),
+    "mixed_windowed": "http://a.b/ 1.2.3.4 a@b.c HKLM\\x C:\\y /z/w ::1 " * (x.SCAN_WINDOW // 46 + 200),
+    "registries_windowed": "HKLM\\" * (x.SCAN_WINDOW // 5 + 1000),
+    "unix_windowed": "/a" * (x.SCAN_WINDOW // 2 + 2000),
 }
+
+#: The default bound only catches algorithmic regressions; IOC_HARVESTER_PERF=1
+#: applies the strict benchmark bound, meant for a quiet machine.
+TIME_LIMIT = 10.0 if os.environ.get("IOC_HARVESTER_PERF") == "1" else 30.0
 
 
 @pytest.mark.parametrize("name", sorted(PATHOLOGICAL))
@@ -229,4 +262,4 @@ def test_pathological_inputs_are_linear(name):
     found = x.extract_all(text)
     elapsed = time.perf_counter() - started
     check_results(text, found)
-    assert elapsed < 10.0, f"{name} took {elapsed:.2f}s"
+    assert elapsed < TIME_LIMIT, f"{name} took {elapsed:.2f}s"

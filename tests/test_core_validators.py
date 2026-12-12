@@ -10,13 +10,16 @@ import pytest
 from ioc_harvester.core import ParseError
 from ioc_harvester.core import validators as v
 
-GENESIS = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
-P2SH_EXAMPLE = "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy"
-P2PKH_EXAMPLE = "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2"
-P2WPKH = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"  # BIP 173
-P2WSH = "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3"  # BIP 173
-P2TR = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0"  # BIP 350
-SECP256K1_GX = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+# Fixture origins: tests/PROVENANCE.md.
+GENESIS = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"  # public blockchain data
+# Synthetic addresses (see test_synthetic_addresses_are_reproducible).
+P2SH_EXAMPLE = "3PnzvdS6MCrkAc38HzBF7FBhDZBGqWuXiR"
+P2PKH_EXAMPLE = "19AVhWJrH2RBrNxYXsjdVE8ikKijHe8dES"
+# Regenerated from public constants in test_segwit_examples_are_regenerated_from_public_constants.
+P2WPKH = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+P2WSH = "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3"
+P2TR = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0"
+SECP256K1_GX = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"  # SEC 2 generator x
 
 
 # --------------------------------------------------------------------------
@@ -192,22 +195,30 @@ def test_ipv6_value_bounds():
 # --------------------------------------------------------------------------
 
 
-def test_tld_set_contents():
-    assert isinstance(v.TLD_SET, frozenset)
-    assert 1400 <= len(v.TLD_SET) <= 1700
-    for tld in ("com", "net", "org", "io", "ru", "cn", "de", "uk", "xyz", "top", "zip", "xn--p1ai", "onion"):
-        assert tld in v.TLD_SET
-    for not_tld in ("exe", "dll", "sys", "json", "txt", "local", "localhost", "bin", "lan"):
-        assert not_tld not in v.TLD_SET
-    pattern = re.compile(r"(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})")
-    assert all(pattern.fullmatch(tld) for tld in v.TLD_SET)
-    assert re.fullmatch(r"\d{10}", v.IANA_TLD_LIST_VERSION)
+def test_tld_rules_need_no_bundled_list():
+    for tld in ("com", "net", "org", "io", "ru", "cn", "de", "uk", "xyz", "top", "zip", "xn--p1ai", "onion",
+                "newgtld", "COM"):
+        assert v.is_plausible_tld(tld), tld
+    for not_tld in ("exe", "dll", "sys", "json", "txt", "bin", "js", "local", "localhost", "lan", "test", "example",
+                    "invalid", "internal", "alt", "corp", "home", "localdomain", "c0m", "123", "a", "", "x" * 64,
+                    "xn--", "xn--abc-", "xn--" + "a" * 60, "co.uk", "cöm", None, 3):
+        assert not v.is_plausible_tld(not_tld), not_tld
+    assert not (v.NON_PUBLIC_TLDS & v.COMMON_TLDS) and not (v.FILE_EXTENSIONS & v.COMMON_TLDS)
+    assert not (v.FILE_EXTENSIONS & v.NON_PUBLIC_TLDS)
+    assert v.is_plausible_tld("xn--" + "a" * 59) and v.is_plausible_tld("xn--a-b")
+    for tld in v.COMMON_TLDS | v.SPECIAL_USE_TLDS:
+        assert v.is_plausible_tld(tld) and v.is_common_tld(tld), tld
+    for tld in ("ru", "de", "xn--p1ai", "onion", "info", "ARPA"):
+        assert v.is_common_tld(tld), tld
+    for tld in ("newgtld", "mallocgc", "dll", "local", 7):
+        assert not v.is_common_tld(tld), tld
+    assert not hasattr(v, "TLD_SET")  # no list of delegated TLDs is bundled
 
 
 @pytest.mark.parametrize(
     "name",
     ["example.com", "sub.example.co.uk", "EXAMPLE.COM", "a-b.io", "xn--80ak6aa92e.com", "1.example.net",
-     "example.com.", "a" * 63 + ".com", "evil.onion"],
+     "example.com.", "a" * 63 + ".com", "evil.onion", "c2.example.newgtld"],
 )
 def test_valid_domains(name):
     assert v.is_valid_hostname(name)
@@ -216,7 +227,8 @@ def test_valid_domains(name):
 
 @pytest.mark.parametrize(
     "name",
-    ["localhost", "example.invalidtld", "-a.com", "a-.com", "a..com", ".a.com", "a" * 64 + ".com",
+    ["localhost", "example.invalid", "printer.lan", "host.local", "kernel32.dll", "a.b", "x.c0m", "-a.com",
+     "a-.com", "a..com", ".a.com", "a" * 64 + ".com",
      ("a" * 60 + ".") * 5 + "com", "1.2.3.4", "", "exa mple.com", "ex_ample.com", "example.com..", None, 42,
      "bücher.de"],
 )
@@ -234,12 +246,12 @@ def test_hostname_length_limits():
 
 
 def test_custom_tlds_are_normalized():
-    assert v.normalize_tlds(None) is v.TLD_SET
-    assert v.normalize_tlds(v.TLD_SET) is v.TLD_SET
+    assert v.normalize_tlds(None) is None  # the default rules, not a fixed set
     assert v.normalize_tlds([".LOCAL", " Corp ", ""]) == frozenset({"local", "corp"})
     assert v.normalize_tlds(frozenset({".Lan"})) == frozenset({"lan"})
     assert v.is_valid_domain("printer.lan", tlds={"lan"})
     assert not v.is_valid_domain("example.com", tlds={"lan"})
+    assert v.is_valid_domain("kernel32.dll", tlds=["dll"])  # a caller's set replaces every default rule
 
 
 @pytest.mark.parametrize("bad", ["com", b"com", 7, ["com", 3], frozenset({"com", 3})])
@@ -257,20 +269,66 @@ def test_custom_tlds_hard_cap():
 # Base58 / Base58Check
 # --------------------------------------------------------------------------
 
-BASE58_VECTORS = [  # Bitcoin Core src/test/data/base58_encode_decode.json
+BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+#: Synthetic known answers that follow from the definition: a big-endian
+#: base-58 number with digits 1-9A-HJ-NP-Za-km-z, one "1" per leading zero byte.
+BASE58_VECTORS = [
     ("", ""),
-    ("61", "2g"),
-    ("626262", "a3gV"),
-    ("636363", "aPEr"),
-    ("73696d706c792061206c6f6e6720737472696e67", "2cFupjhnEsSn59qHXstmK2ffpLv2"),
-    ("00eb15231dfceb60925886b67d065299925915aeb172c06647", "1NS17iag9jJgTHD1VXjvLCEnZuQ3rJDE9L"),
-    ("516b6fcd0f", "ABnLTmg"),
-    ("bf4f89001e670274dd", "3SEo3LWLoPntC"),
-    ("572e4794", "3EFU7m"),
-    ("ecac89cad93923c02321", "EJDM8drfXA6uyA"),
-    ("10c8511e", "Rt5zm"),
-    ("00000000000000000000", "1111111111"),
+    ("00", "1"),
+    ("000000", "111"),
+    ("39", "z"),  # 57
+    ("3a", "21"),  # 58 = 1 * 58 + 0
+    ("003a", "121"),
+    ("0d24", "211"),  # 58 ** 2
+    ("02fa27", "zzz"),  # 58 ** 3 - 1
+    ("ff", "5Q"),  # 255 = 4 * 58 + 23
+    ("0100", "5R"),  # 256 = 4 * 58 + 24
+    ("acad10", "21111"),  # 58 ** 4
 ]
+
+
+def _reference_base58(data: bytes) -> str:
+    """Schoolbook long division of the byte string by 58 (independent of the core's big integers)."""
+    digits = []
+    number = list(data)
+    while any(number):
+        remainder = 0
+        quotient = []
+        for byte in number:
+            remainder = remainder * 256 + byte
+            quotient.append(remainder // 58)
+            remainder %= 58
+        digits.append(BASE58_ALPHABET[remainder])
+        number = quotient
+    zeros = len(data) - len(data.lstrip(b"\x00"))
+    return "1" * zeros + "".join(reversed(digits))
+
+
+def _reference_base58check(payload: bytes) -> str:
+    checksum = hashlib.sha256(hashlib.sha256(payload).digest()).digest()[:4]
+    return _reference_base58(payload + checksum)
+
+
+def test_synthetic_addresses_are_reproducible():
+    """The example addresses are made here from fixed payloads, not copied from anywhere."""
+    for label, version, address in ((b"ioc-harvester synthetic P2SH", 0x05, P2SH_EXAMPLE),
+                                    (b"ioc-harvester synthetic P2PKH", 0x00, P2PKH_EXAMPLE)):
+        payload = bytes([version]) + hashlib.sha256(label).digest()[:20]
+        assert _reference_base58check(payload) == address
+        assert v.base58check_encode(payload) == address
+    # The genesis block's coinbase address is public blockchain data: version 0 and this key hash.
+    genesis_payload = bytes.fromhex("00" + "62e907b15cbf27d5425399ebf6f0fb50ebb88f18")
+    assert _reference_base58check(genesis_payload) == GENESIS == v.base58check_encode(genesis_payload)
+
+
+def test_base58_agrees_with_the_reference_on_random_data():
+    rng = random.Random(0x58)
+    for _ in range(300):
+        data = bytes(rng.randrange(256) for _ in range(rng.randint(0, 40)))
+        if rng.random() < 0.3:
+            data = b"\x00" * rng.randint(1, 4) + data
+        assert v.base58_encode(data) == _reference_base58(data)
 
 
 @pytest.mark.parametrize("hex_data,encoded", BASE58_VECTORS)
@@ -391,6 +449,62 @@ def test_bip350_taproot_program_is_generator_x():
     assert v.bech32_decode(P2TR)[2] == "bech32m"
 
 
+def _reference_gf32_tables() -> tuple[list[int], list[int]]:
+    """Powers and logarithms of the generator 2 of GF(32) = GF(2)[a] / (a^5 + a^3 + 1)."""
+    powers, logs = [0] * 62, [0] * 32
+    element = 1
+    for exponent in range(31):
+        powers[exponent] = powers[exponent + 31] = element
+        logs[element] = exponent
+        element <<= 1
+        if element & 32:
+            element ^= 0b101001
+    return powers, logs
+
+
+def _reference_segwit_address(version: int, program: bytes) -> str:
+    """BIP 173 / BIP 350 encoding by plain polynomial long division (independent of the core)."""
+    powers, logs = _reference_gf32_tables()
+    bits = "".join(f"{byte:08b}" for byte in program)
+    bits += "0" * (-len(bits) % 5)
+    data = [version] + [int(bits[i : i + 5], 2) for i in range(0, len(bits), 5)]
+    codes = [ord(char) for char in "bc"]
+    dividend = [1] + [c >> 5 for c in codes] + [0] + [c & 31 for c in codes] + data + [0] * 6
+    generator = [1, 29, 22, 20, 21, 29, 18]
+    for index in range(len(dividend) - 6):
+        lead = dividend[index]
+        if lead:
+            for offset, coefficient in enumerate(generator):
+                if coefficient:
+                    dividend[index + offset] ^= powers[logs[lead] + logs[coefficient]]
+    constant = 1 if version == 0 else 0x2BC830A3
+    target = [(constant >> (5 * (5 - i))) & 31 for i in range(6)]
+    checksum = [have ^ want for have, want in zip(dividend[-6:], target)]
+    charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+    return "bc1" + "".join(charset[value] for value in data + checksum)
+
+
+def test_segwit_examples_are_regenerated_from_public_constants():
+    """The SegWit examples encode programs built from the secp256k1 generator (SEC 2); BIP 173 and
+    BIP 350 publish the same strings as test vectors."""
+    compressed_g_hash160 = "751e76e8199196d454941c45d1b3a323f1433bd6"
+    p2pk_script = bytes.fromhex("21" + "02" + SECP256K1_GX + "ac")
+    examples = [
+        (0, bytes.fromhex(compressed_g_hash160), P2WPKH),
+        (0, hashlib.sha256(p2pk_script).digest(), P2WSH),
+        (1, bytes.fromhex(SECP256K1_GX), P2TR),
+    ]
+    for version, program, address in examples:
+        assert _reference_segwit_address(version, program) == address
+        assert v.segwit_encode("bc", version, program) == address
+    rng = random.Random(350)
+    for _ in range(200):
+        version = rng.randint(0, 16)
+        size = rng.choice([20, 32]) if version == 0 else rng.randint(2, 40)
+        program = bytes(rng.randrange(256) for _ in range(size))
+        assert v.segwit_encode("bc", version, program) == _reference_segwit_address(version, program)
+
+
 @pytest.mark.parametrize(
     "address",
     [
@@ -411,11 +525,11 @@ def test_invalid_segwit_addresses(address):
 
 def test_wrong_checksum_variant_is_rejected():
     program = bytes.fromhex(SECP256K1_GX)
-    data = [1] + v._convert_bits(program, 8, 5, True)
+    data = [1] + v._five_bit_groups(program)
     bech32_v1 = v.bech32_encode("bc", data, "bech32")  # v1 must use bech32m
     with pytest.raises(ParseError):
         v.segwit_decode("bc", bech32_v1)
-    data0 = [0] + v._convert_bits(bytes(20), 8, 5, True)
+    data0 = [0] + v._five_bit_groups(bytes(20))
     bech32m_v0 = v.bech32_encode("bc", data0, "bech32m")  # v0 must use bech32
     with pytest.raises(ParseError):
         v.segwit_decode("bc", bech32m_v0)
@@ -456,7 +570,7 @@ def test_segwit_rule_violations():
     with pytest.raises(ParseError):
         v.bech32_decode("bc1 qw508d")
     with pytest.raises(ParseError):
-        v._convert_bits([1, 2, 300], 5, 8, False)
+        v._bytes_from_groups([1, 2, 300])
     # A data part with only the checksum carries no witness version.
     empty = v.bech32_encode("bc", [], "bech32")
     with pytest.raises(ParseError):
@@ -464,7 +578,7 @@ def test_segwit_rule_violations():
 
 
 def test_segwit_padding_and_version_limits():
-    groups = v._convert_bits(bytes(20), 8, 5, True)
+    groups = v._five_bit_groups(bytes(20))
     bad_padding = v.bech32_encode("bc", [0] + groups + [1], "bech32")  # 5 extra non-zero bits
     with pytest.raises(ParseError, match="padding"):
         v.segwit_decode("bc", bad_padding)
@@ -472,3 +586,24 @@ def test_segwit_padding_and_version_limits():
     with pytest.raises(ParseError, match="above 16"):
         v.segwit_decode("bc", version_17)
     assert not v.is_btc_address(version_17)
+
+
+@pytest.mark.parametrize(
+    "version,size,spec,message",
+    [(1, 1, "bech32m", "2-40 bytes"), (1, 41, "bech32m", "2-40 bytes"), (0, 25, "bech32", "20 or 32 bytes")],
+)
+def test_segwit_program_length_rules(version, size, spec, message):
+    address = v.bech32_encode("bc", [version] + v._five_bit_groups(bytes(range(size))), spec)
+    assert v.bech32_decode(address)[2] == spec  # the checksum itself is fine
+    with pytest.raises(ParseError, match=message):
+        v.segwit_decode("bc", address)
+    assert not v.is_btc_address(address)
+
+
+def test_five_bit_regrouping_round_trips():
+    rng = random.Random(5)
+    for size in range(0, 41):
+        data = bytes(rng.randrange(256) for _ in range(size))
+        groups = v._five_bit_groups(data)
+        assert len(groups) == -(-8 * size // 5) and all(0 <= g < 32 for g in groups)
+        assert v._bytes_from_groups(groups) == data

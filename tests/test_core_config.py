@@ -22,10 +22,52 @@ def test_schema_keys_and_json():
         assert key.startswith(c.SETTINGS_GROUP + ".")
         assert {"title", "type", "default", "description"} <= set(schema) <= known
         assert schema["type"] in python_types
-        assert isinstance(schema["default"], python_types[schema["type"]])
-        assert json.loads(c.setting_properties(key)) == schema
-    assert c.SETTINGS_SCHEMA[c.KEY_TYPES]["default"] == list(IOC_TYPES)
+        # The schema is read-only (tuples for arrays); Binary Ninja receives JSON arrays.
+        properties = json.loads(c.setting_properties(key))
+        assert isinstance(properties["default"], python_types[schema["type"]])
+        assert properties == {name: list(v) if isinstance(v, tuple) else v for name, v in schema.items()}
+    assert list(c.SETTINGS_SCHEMA[c.KEY_TYPES]["default"]) == list(IOC_TYPES)
+    assert json.loads(c.setting_properties(c.KEY_TYPES))["default"] == list(IOC_TYPES)
     assert c.SETTINGS_SCHEMA[c.KEY_MIN_CONFIDENCE]["default"] == c.DEFAULT_MIN_CONFIDENCE == 0.4
+
+
+def test_group_and_keys_follow_the_package_name_and_alias_the_old_ones():
+    assert c.SETTINGS_GROUP == "ioc_harvester" and c.LEGACY_SETTINGS_GROUP == "iocHarvester"
+    names = {"minConfidence", "types", "includeNonPublicIPs", "dedupe", "defangReport"}
+    assert {key.split(".", 1)[1] for key in c.SETTINGS_SCHEMA} == names
+    for key in c.SETTINGS_SCHEMA:
+        assert key.startswith("ioc_harvester.")
+        old = c.legacy_key(key)
+        assert old == "iocHarvester." + key.split(".", 1)[1]
+        assert json.loads(c.setting_properties(key))["aliases"] == [old]
+    for bad in ("iocHarvester.minConfidence", "ioc_harvester", "ioc_harvester.", "other.x", None):
+        with pytest.raises(ValueError):
+            c.legacy_key(bad)  # type: ignore[arg-type]
+
+
+def test_schema_is_read_only():
+    with pytest.raises(TypeError):
+        c.SETTINGS_SCHEMA[c.KEY_DEDUPE] = {}  # type: ignore[index]
+    with pytest.raises(TypeError):
+        c.SETTINGS_SCHEMA[c.KEY_DEDUPE]["default"] = False  # type: ignore[index]
+    assert isinstance(c.SETTINGS_SCHEMA[c.KEY_TYPES]["default"], tuple)
+
+
+def test_min_confidence_is_a_fractional_spin_box():
+    # Binary Ninja 6.0 shows an integer spin box for a number setting without "precision".
+    assert c.SETTINGS_SCHEMA[c.KEY_MIN_CONFIDENCE]["precision"] == 2
+    assert json.loads(c.setting_properties(c.KEY_MIN_CONFIDENCE))["precision"] == 2
+    for key, schema in c.SETTINGS_SCHEMA.items():
+        if schema["type"] != "number":
+            continue
+        bounds = [schema[name] for name in ("default", "minValue", "maxValue") if name in schema]
+        if any(isinstance(value, float) for value in bounds):  # a fractional setting
+            assert isinstance(schema.get("precision"), int) and not isinstance(schema["precision"], bool), key
+
+
+def test_settings_stay_out_of_project_and_resource_scopes():
+    for key in c.SETTINGS_SCHEMA:
+        assert json.loads(c.setting_properties(key))["ignore"] == ["SettingsProjectScope", "SettingsResourceScope"]
 
 
 def test_defaults_produce_expected_options():

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from types import MappingProxyType
 
 from .harvest import HarvestOptions
 from .models import IOC_TYPES
@@ -16,14 +17,21 @@ __all__ = [
     "KEY_INCLUDE_NON_PUBLIC",
     "KEY_MIN_CONFIDENCE",
     "KEY_TYPES",
+    "LEGACY_SETTINGS_GROUP",
     "SETTINGS_GROUP",
     "SETTINGS_GROUP_TITLE",
     "SETTINGS_SCHEMA",
+    "legacy_key",
     "options_from_values",
     "setting_properties",
 ]
 
-SETTINGS_GROUP = "iocHarvester"
+#: Settings group; every key is ``ioc_harvester.<name>``.
+SETTINGS_GROUP = "ioc_harvester"
+#: The group the first release used. Every setting lists its old key
+#: (``iocHarvester.<name>``) under ``aliases``, Binary Ninja's schema property
+#: for deprecated keys, so values saved under the old names keep applying.
+LEGACY_SETTINGS_GROUP = "iocHarvester"
 SETTINGS_GROUP_TITLE = "IOC Harvester"
 
 KEY_MIN_CONFIDENCE = SETTINGS_GROUP + ".minConfidence"
@@ -34,45 +42,87 @@ KEY_DEFANG_REPORT = SETTINGS_GROUP + ".defangReport"
 
 DEFAULT_MIN_CONFIDENCE = 0.4
 
-SETTINGS_SCHEMA: dict[str, dict[str, object]] = {
-    KEY_MIN_CONFIDENCE: {
-        "title": "Minimum confidence",
-        "type": "number",
-        "default": DEFAULT_MIN_CONFIDENCE,
-        "minValue": 0.0,
-        "maxValue": 1.0,
-        "description": "IOCs whose heuristic confidence (0.0-1.0) is below this value are not reported.",
-    },
-    KEY_TYPES: {
-        "title": "IOC types",
-        "type": "array",
-        "default": list(IOC_TYPES),
-        "description": "IOC types to extract. Valid entries: " + ", ".join(IOC_TYPES) + ".",
-    },
-    KEY_INCLUDE_NON_PUBLIC: {
-        "title": "Include non-public IP addresses",
-        "type": "boolean",
-        "default": False,
-        "description": "Also report private, loopback, link-local, documentation, multicast and reserved addresses.",
-    },
-    KEY_DEDUPE: {
-        "title": "Deduplicate",
-        "type": "boolean",
-        "default": True,
-        "description": "Report each (type, value) once, at its lowest address.",
-    },
-    KEY_DEFANG_REPORT: {
-        "title": "Defang values in the report",
-        "type": "boolean",
-        "default": True,
-        "description": "Show URLs, domains, IPs and e-mail addresses defanged (hxxp, [.]) in the on-screen report. Exports are never defanged.",
-    },
-}
+#: Report preferences, not analysis inputs: they live in the user scope only,
+#: so a copy saved with an analysis database never overrides a later change.
+_IGNORED_SCOPES = ("SettingsProjectScope", "SettingsResourceScope")
+
+
+def legacy_key(key: str) -> str:
+    """The key the first release used for ``key`` (``ioc_harvester.x`` -> ``iocHarvester.x``)."""
+    group, dot, name = key.partition(".") if isinstance(key, str) else ("", "", "")
+    if group != SETTINGS_GROUP or not dot or not name:
+        raise ValueError(f"not a setting of this plugin: {key!r}")
+    return LEGACY_SETTINGS_GROUP + "." + name
+
+
+def _aliases(key: str) -> tuple[str, ...]:
+    return (legacy_key(key),)
+
+
+#: Read-only schema; tuples are emitted as JSON arrays by :func:`setting_properties`.
+SETTINGS_SCHEMA: Mapping[str, Mapping[str, object]] = MappingProxyType(
+    {
+        KEY_MIN_CONFIDENCE: MappingProxyType(
+            {
+                "title": "Minimum confidence",
+                "type": "number",
+                "default": DEFAULT_MIN_CONFIDENCE,
+                "minValue": 0.0,
+                "maxValue": 1.0,
+                "precision": 2,
+                "description": "IOCs whose heuristic confidence (0.0-1.0) is below this value are not reported.",
+                "ignore": _IGNORED_SCOPES,
+                "aliases": _aliases(KEY_MIN_CONFIDENCE),
+            }
+        ),
+        KEY_TYPES: MappingProxyType(
+            {
+                "title": "IOC types",
+                "type": "array",
+                "default": tuple(IOC_TYPES),
+                "description": "IOC types to extract. Valid entries: " + ", ".join(IOC_TYPES) + ".",
+                "ignore": _IGNORED_SCOPES,
+                "aliases": _aliases(KEY_TYPES),
+            }
+        ),
+        KEY_INCLUDE_NON_PUBLIC: MappingProxyType(
+            {
+                "title": "Include non-public IP addresses",
+                "type": "boolean",
+                "default": False,
+                "description": "Also report private, loopback, link-local, documentation, multicast and reserved addresses.",
+                "ignore": _IGNORED_SCOPES,
+                "aliases": _aliases(KEY_INCLUDE_NON_PUBLIC),
+            }
+        ),
+        KEY_DEDUPE: MappingProxyType(
+            {
+                "title": "Deduplicate",
+                "type": "boolean",
+                "default": True,
+                "description": "Report each (type, value) once, at its lowest address.",
+                "ignore": _IGNORED_SCOPES,
+                "aliases": _aliases(KEY_DEDUPE),
+            }
+        ),
+        KEY_DEFANG_REPORT: MappingProxyType(
+            {
+                "title": "Defang values in the report",
+                "type": "boolean",
+                "default": True,
+                "description": "Show URLs, domains, IPs and e-mail addresses defanged (hxxp, [.]) in the on-screen report. Exports are never defanged.",
+                "ignore": _IGNORED_SCOPES,
+                "aliases": _aliases(KEY_DEFANG_REPORT),
+            }
+        ),
+    }
+)
 
 
 def setting_properties(key: str) -> str:
     """JSON properties string for ``Settings.register_setting``."""
-    return json.dumps(SETTINGS_SCHEMA[key], sort_keys=True)
+    properties = {name: list(value) if isinstance(value, tuple) else value for name, value in SETTINGS_SCHEMA[key].items()}
+    return json.dumps(properties, sort_keys=True)
 
 
 def options_from_values(

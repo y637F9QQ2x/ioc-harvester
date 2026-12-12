@@ -7,8 +7,9 @@ import io
 import json
 import re
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
+from types import MappingProxyType
 
 from .defang import defang
 from .errors import ParseError
@@ -29,7 +30,7 @@ __all__ = [
 CSV_FIELDS: tuple[str, ...] = ("type", "value", "offset", "confidence", "raw")
 
 #: STIX 2.1 hashing-algorithm-ov names.
-STIX_HASH_NAMES = {"md5": "MD5", "sha1": "SHA-1", "sha256": "SHA-256"}
+STIX_HASH_NAMES: Mapping[str, str] = MappingProxyType({"md5": "MD5", "sha1": "SHA-1", "sha256": "SHA-256"})
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _SURROGATES_RE = re.compile("[\ud800-\udfff]")
@@ -49,6 +50,22 @@ def _check_iocs(iocs: Iterable[IOC]) -> list[IOC]:
         if not isinstance(item, IOC):
             raise ParseError(f"expected IOC objects, got {type(item).__name__}")
     return items
+
+
+def _clean(ioc: IOC) -> IOC:
+    """``ioc`` with lone surrogates in ``value`` and ``raw`` replaced by U+FFFD.
+
+    Unpaired surrogates (undecodable UTF-8 bytes, broken UTF-16) would become
+    ``\\udcXX`` escapes that strict JSON and STIX parsers reject. The lengths do
+    not change, so the IOC stays valid.
+    """
+    return IOC(
+        ioc.type,
+        _SURROGATES_RE.sub("�", ioc.value),
+        ioc.offset,
+        ioc.confidence,
+        _SURROGATES_RE.sub("�", ioc.raw),
+    )
 
 
 # --------------------------------------------------------------------------
@@ -92,8 +109,11 @@ def to_csv(iocs: Iterable[IOC], *, excel_safe: bool = True) -> str:
 
 
 def to_json(iocs: Iterable[IOC], *, indent: int | None = 2) -> str:
-    """JSON array of ``{type, value, offset, confidence, raw}`` objects (ASCII-only output)."""
-    items = _check_iocs(iocs)
+    """JSON array of ``{type, value, offset, confidence, raw}`` objects (ASCII-only output).
+
+    Lone surrogates become U+FFFD, so strict JSON parsers accept the output.
+    """
+    items = [_clean(ioc) for ioc in _check_iocs(iocs)]
     if indent is not None and (isinstance(indent, bool) or not isinstance(indent, int) or not 0 <= indent <= 8):
         raise ParseError("indent must be None or an int between 0 and 8")
     return json.dumps([ioc.to_dict() for ioc in items], indent=indent, ensure_ascii=True)
@@ -169,9 +189,10 @@ def to_stix21(iocs: Iterable[IOC], *, now: datetime | None = None) -> dict[str, 
     (extraction alone says nothing about intent), a 0-100 ``confidence`` and
     the first offset in ``description``. ``now`` (naive values are taken as
     UTC) fixes ``created``/``modified``/``valid_from``; it defaults to the
-    current time. Identifiers are random UUIDv4 values.
+    current time. Identifiers are random UUIDv4 values. Lone surrogates in
+    values become U+FFFD before indicators are deduplicated.
     """
-    items = _check_iocs(iocs)
+    items = [_clean(ioc) for ioc in _check_iocs(iocs)]
     if now is None:
         now = datetime.now(timezone.utc)
     elif not isinstance(now, datetime):
@@ -261,11 +282,13 @@ def to_text_report(
 # --------------------------------------------------------------------------
 
 #: Export format name -> (file extension, description).
-EXPORT_FORMATS: dict[str, tuple[str, str]] = {
-    "json": ("json", "JSON"),
-    "csv": ("csv", "CSV"),
-    "stix": ("json", "STIX 2.1 bundle"),
-}
+EXPORT_FORMATS: Mapping[str, tuple[str, str]] = MappingProxyType(
+    {
+        "json": ("json", "JSON"),
+        "csv": ("csv", "CSV"),
+        "stix": ("json", "STIX 2.1 bundle"),
+    }
+)
 
 
 def render_export(iocs: Iterable[IOC], fmt: str, *, now: datetime | None = None) -> str:

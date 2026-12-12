@@ -69,20 +69,20 @@ def test_values(manifest):
     assert manifest["pluginmetadataversion"] == 2
     assert manifest["name"] == "IOC Harvester"
     assert manifest["description"] == "Extract and validate IOCs from binary strings"
-    assert manifest["longdescription"] == ""
     assert manifest["author"] == "Kazuma Matsumoto"
     assert manifest["api"] == ["python3"]
     assert manifest["platforms"] == PLATFORMS
     assert manifest["minimumbinaryninjaversion"] == 10601
     assert manifest["type"] == ["helper"]
     assert set(manifest["type"]) <= ALLOWED_TYPES and manifest["type"]
-    assert set(manifest["installinstructions"]) == set(PLATFORMS)
-    assert all(isinstance(text, str) for text in manifest["installinstructions"].values())
+    assert manifest["installinstructions"] == {
+        platform: "Install via the Extension Manager (Plugins > Manage Extensions)." for platform in PLATFORMS
+    }
 
 
 def test_version(manifest):
     assert re.fullmatch(r"\d+\.\d+\.\d+", manifest["version"])
-    assert manifest["version"] == "1.0.0" == ioc_harvester.__version__
+    assert manifest["version"] == "1.0.1" == ioc_harvester.__version__
 
 
 def test_name_has_no_forbidden_words(manifest):
@@ -99,7 +99,10 @@ def test_license(manifest):
 
 def test_project_files():
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert pyproject.startswith("# IOC Harvester is a Binary Ninja plugin, not an installable Python distribution.\n")
     assert '[tool.pytest.ini_options]\ntestpaths = ["tests"]\naddopts = "--import-mode=importlib -q"' in pyproject
+    report = pyproject.split("[tool.coverage.report]", 1)[1]
+    assert 'include = ["ioc_harvester/core/*"]' in report and "fail_under = 90" in report
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
     for entry in ("__pycache__/", "*.pyc", ".pytest_cache/", "*.bndb", "dist/", "*.egg-info/"):
         assert entry in gitignore
@@ -109,7 +112,82 @@ def test_readme_documents_exactly_the_registered_commands():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     for _kind, name, _description, _action in plugin.COMMANDS:
         assert name.replace("\\", " > ") in readme, name
-    documented = re.findall(r"^\| `(IOC Harvester > [^`]+)`", readme, flags=re.MULTILINE)
+    documented = re.findall(r"^\| `Plugins > (IOC Harvester > [^`]+)`", readme, flags=re.MULTILINE)
     assert sorted(documented) == sorted(name.replace("\\", " > ") for _k, name, _d, _a in plugin.COMMANDS)
-    for key in plugin.config.SETTINGS_SCHEMA:
+    for key, schema in plugin.config.SETTINGS_SCHEMA.items():
         assert f"`{key}`" in readme, key
+        assert f"| `{key}` | {schema['title']} |" in readme, schema["title"]
+
+
+SUPERLATIVES = ("first", "only", "best", "better", "faster", "superior")
+
+
+def _section(readme: str, heading: str) -> str:
+    return readme.split(f"\n## {heading}\n", 1)[1].split("\n## ", 1)[0]
+
+
+def test_longdescription_is_markdown_for_the_extension_manager(manifest):
+    """A non-empty longdescription replaces the README there, whose relative links would break."""
+    long = manifest["longdescription"]
+    assert 100 <= len(long) < 4000
+    assert "\n## Features\n" in long and "\n## Usage\n" in long
+    assert "Plugins > IOC Harvester" in long and "Settings > IOC Harvester" in long
+    for _kind, name, _description, _action in plugin.COMMANDS:
+        command = name.split("\\")[1].rstrip(".")
+        assert command in long, command
+    assert "](" not in long  # no links, so nothing can be relative
+    lowered = long.lower()
+    assert not [word for word in SUPERLATIVES if re.search(rf"\b{word}\b", lowered)]
+
+
+def test_manifest_formatting(manifest):
+    """UTF-8 without BOM, 2-space indent, non-ASCII kept, one trailing newline: exactly what the writer produces."""
+    expected = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    assert (ROOT / "plugin.json").read_bytes() == expected
+
+
+def test_no_third_party_data_is_bundled():
+    assert not (ROOT / "ioc_harvester" / "core" / "tld_data.py").exists()
+    assert not (ROOT / "tools" / "gen_tld_data.py").exists()
+    provenance = (ROOT / "ioc_harvester" / "core" / "PROVENANCE.md").read_text(encoding="utf-8")
+    assert "No third-party code or data is bundled" in provenance
+    for name in ("NON_PUBLIC_TLDS", "SPECIAL_USE_TLDS", "COMMON_TLDS", "FILE_EXTENSIONS", "AMBIGUOUS_TLDS",
+                 "CODE_PREFIXES"):
+        assert name in provenance, name
+    tests_provenance = (ROOT / "tests" / "PROVENANCE.md").read_text(encoding="utf-8")
+    assert "No fixture files are bundled" in tests_provenance
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "No third-party code or data is bundled" in readme
+    limitations = " ".join(_section(readme, "Limitations").split())
+    assert "No list of delegated top-level domains is bundled" in limitations
+    assert readme.endswith("\n## License\n\nMIT, see [LICENSE](LICENSE).\n")
+    skipped = {".git", "__pycache__", ".pytest_cache", "htmlcov"}
+    for path in ROOT.rglob("*"):
+        if path.is_file() and not skipped & set(path.relative_to(ROOT).parts) and path.name != ".coverage":
+            assert path.stat().st_size <= 64 * 1024, path
+
+
+def test_readme_prior_art_credits_the_established_tools_humbly():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    flat = " ".join(_section(readme, "Prior art").split())
+    credits = [
+        ("https://github.com/InQuest/iocextract", "InQuest Labs", "GPL-2.0"),
+        ("https://github.com/fhightower/ioc-finder", "Floyd Hightower", "LGPL-3.0"),
+        ("https://github.com/microsoft/msticpy", "Microsoft", "MIT"),
+        ("https://github.com/gchq/CyberChef", "GCHQ", "Apache-2.0"),
+    ]
+    for url, author, license_name in credits:
+        assert f"]({url}) by {author} ({license_name})" in flat, url
+    assert "No code from these projects is used; this implementation follows the public specifications" in flat
+    assert "not affiliated with or endorsed by" in flat
+    assert "BIP 173 (Pieter Wuille and Greg Maxwell)" in flat and "BIP 350 (Pieter Wuille)" in flat
+    assert "thanks" in flat
+    lowered = flat.lower()
+    assert not [word for word in SUPERLATIVES if re.search(rf"\b{word}\b", lowered)]
+
+
+def test_readme_documents_the_settings_migration():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    flat = " ".join(_section(readme, "Settings").split())
+    assert "`iocHarvester`" in flat and "`aliases`" in flat
+    assert "`iocHarvester.minConfidence`" in flat

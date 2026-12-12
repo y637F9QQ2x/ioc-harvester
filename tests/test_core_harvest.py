@@ -6,6 +6,8 @@ import pytest
 
 from ioc_harvester.core import IOC_TYPES, ParseError
 from ioc_harvester.core import decoding as dec
+from ioc_harvester.core.errors import HarvestCancelled
+from ioc_harvester.core.extractors import extract_all
 from ioc_harvester.core.harvest import HarvestOptions, HarvestResult, StringBlob, blob_from_bytes, harvest
 
 URL = "http://evil.com/gate.php"
@@ -295,6 +297,23 @@ def test_harvest_utf8_offsets_are_mapped_in_linear_time(monkeypatch):
     assert sum(measured) <= len(text)  # every character is measured once, not once per IOC
 
 
+def test_harvest_ascii_utf8_offsets_are_mapped_in_linear_time(monkeypatch):
+    import ioc_harvester.core.harvest as harvest_module
+
+    measured = []
+    original = harvest_module.char_to_byte_offset
+
+    def counting(text, index, encoding):
+        measured.append(index)
+        return original(text, index, encoding)
+
+    monkeypatch.setattr(harvest_module, "char_to_byte_offset", counting)
+    text = " 8.8.4.4" * 2000  # ASCII only: no prefix has to be measured at all
+    result = harvest([blob_from_bytes(0x1000, text.encode("utf-8"), "utf-8")], HarvestOptions(dedupe=False))
+    assert [i.offset for i in result.iocs] == [0x1000 + 1 + 8 * n for n in range(2000)]
+    assert sum(measured) <= len(text)
+
+
 def test_byte_offset_mapper_matches_char_to_byte_offset_in_any_order():
     from ioc_harvester.core.harvest import _ByteOffsets
 
@@ -325,6 +344,38 @@ def test_harvest_cancellation_and_progress():
     done = harvest(blobs, progress=seen.append, check_every=3)
     assert not done.cancelled and seen == [3, 6, 9, 10]
     assert harvest([], progress=seen.append).blobs_scanned == 0
+
+
+def test_harvest_cancels_inside_one_large_blob():
+    big = StringBlob(0, "a.com " * 200_000)  # more than 1 Mi characters
+    calls = []
+
+    def cancel_on_third_call():
+        calls.append(1)
+        return len(calls) >= 3
+
+    result = harvest([big], should_cancel=cancel_on_third_call)
+    assert result.cancelled and len(calls) == 3 and result.blobs_scanned == 0 and result.iocs == []
+
+
+def test_extract_all_polls_should_cancel_only_for_long_texts():
+    big = "a.com " * 200_000
+    with pytest.raises(HarvestCancelled):
+        extract_all(big, should_cancel=lambda: True)
+    calls = []
+
+    def never():
+        calls.append(1)
+        return False
+
+    short = "a.com " * 40_000  # 240,000 characters: less than one poll interval
+    assert extract_all(short, should_cancel=never) == extract_all(short)
+    assert calls == []
+    found = extract_all(big, types=["domain"], should_cancel=never)
+    assert found == extract_all(big, types=["domain"])
+    assert 2 <= len(calls) <= len(big) // (1 << 18) + 2
+    with pytest.raises(ParseError):
+        extract_all("a.com", should_cancel=5)  # type: ignore[arg-type]
 
 
 def test_harvest_argument_checks():

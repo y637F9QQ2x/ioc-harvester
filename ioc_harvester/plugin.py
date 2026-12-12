@@ -12,15 +12,15 @@ from binaryninja import interaction
 from .bn_adapter import (
     MAX_RANGE_BYTES,
     describe_address,
-    harvest_range,
     harvest_view,
+    range_blobs,
     read_settings,
     view_name,
 )
 from .core import config
 from .core.errors import ParseError
 from .core.exporters import EXPORT_FORMATS, render_export, to_text_report
-from .core.harvest import HarvestOptions, HarvestResult
+from .core.harvest import HarvestOptions, HarvestResult, harvest
 from .core.ip_render import describe_ipv4_value
 from .core.models import IOC_TYPES
 
@@ -143,7 +143,15 @@ def harvest_selection(bv: object, address: int, length: int) -> HarvestTask:
 
     def work(task: HarvestTask) -> None:
         options, defang_report = _settings_for(bv)
-        result = harvest_range(bv, address, length, options, should_cancel=task.is_cancelled)
+        blobs, read = range_blobs(bv, address, length)
+        total = len(blobs)
+        result = harvest(
+            blobs,
+            options,
+            should_cancel=task.is_cancelled,
+            progress=lambda done: task.set_progress(f"scanned {done}/{total} byte views"),
+            check_every=1,
+        )
         task.result = result
         if result.cancelled:
             _log("warn", "selection harvest cancelled")
@@ -151,6 +159,8 @@ def harvest_selection(bv: object, address: int, length: int) -> HarvestTask:
         notes = [f"Binary: {view_name(bv)}", f"Range: {address:#x}-{address + length:#x}"]
         if length > MAX_RANGE_BYTES:
             notes.append(f"Only the first {MAX_RANGE_BYTES} bytes were scanned.")
+        if read < min(length, MAX_RANGE_BYTES):
+            notes.append(f"Only {read:#x} of {length:#x} bytes could be read and were scanned.")
         _show_report(bv, result, notes + _option_notes(options), defang_report)
         _log("info", f"{len(result.iocs)} IOC(s) in {address:#x}+{length:#x}")
 
@@ -175,7 +185,12 @@ def export_iocs(bv: object, fmt: str) -> HarvestTask | None:
 
     def work(task: HarvestTask) -> None:
         options, _defang_report = _settings_for(bv)
-        result = harvest_view(bv, options, should_cancel=task.is_cancelled)
+        result = harvest_view(
+            bv,
+            options,
+            should_cancel=task.is_cancelled,
+            progress=lambda done, total: task.set_progress(f"scanned {done}/{total} strings"),
+        )
         task.result = result
         if result.cancelled:
             _log("warn", "export cancelled; nothing written")
@@ -250,7 +265,8 @@ def _register_settings() -> None:
     settings = bn.Settings()
     settings.register_group(config.SETTINGS_GROUP, config.SETTINGS_GROUP_TITLE)
     for key in config.SETTINGS_SCHEMA:
-        if not settings.register_setting(key, config.setting_properties(key)):
+        # A copy of the plugin loaded under another folder name registered it already.
+        if not settings.register_setting(key, config.setting_properties(key)) and not settings.contains(key):
             _log("warn", f"setting {key} was rejected by Binary Ninja; its default will be used")
 
 

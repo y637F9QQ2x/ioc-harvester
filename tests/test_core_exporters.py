@@ -97,11 +97,26 @@ def test_json_options_and_unicode():
     assert "\n" not in text and text.isascii()
     loaded = json.loads(text)[0]
     assert loaded["value"] == ioc.value
-    assert loaded["raw"] == "x\udc80"  # a lone surrogate survives as an escape
+    assert loaded["raw"] == "x�"  # a lone surrogate becomes U+FFFD, not a \udcXX escape
     assert e.to_json([]) == "[]"
     for bad in (-1, 9, True, "2"):
         with pytest.raises(ParseError):
             e.to_json(SAMPLES, indent=bad)  # type: ignore[arg-type]
+
+
+def test_json_and_stix_replace_lone_surrogates():
+    # Strict JSON/STIX parsers reject unpaired surrogate escapes (RFC 8259 section 8.2).
+    ioc = IOC("file_path", "C:\\a\udcff.exe", 0, 0.75, "C:\\a\udcff.exe")
+    lone = re.compile("[\ud800-\udfff]")
+    for text in (e.to_json([ioc]), e.render_export([ioc], "json"), e.render_export([ioc], "stix", now=FIXED_NOW)):
+        assert "\\ufffd" in text and "\\udc" not in text and "\\ud8" not in text
+        assert not lone.search(json.dumps(json.loads(text), ensure_ascii=False))
+    assert json.loads(e.to_json([ioc]))[0]["value"] == "C:\\a\ufffd.exe"
+    pattern = e.to_stix21([ioc], now=FIXED_NOW)["objects"][0]["pattern"]
+    assert pattern == "[file:name = 'a\ufffd.exe' AND file:parent_directory_ref.path = 'C:\\\\']"
+    # Values that differ only in the replaced characters become one indicator.
+    twin = IOC("file_path", "C:\\a\ud800.exe", 0x10, 0.75, "C:\\a\ud800.exe")
+    assert len(e.to_stix21([ioc, twin], now=FIXED_NOW)["objects"]) == 1
 
 
 @pytest.mark.parametrize("func", [e.to_csv, e.to_json, e.to_stix21, e.to_text_report])

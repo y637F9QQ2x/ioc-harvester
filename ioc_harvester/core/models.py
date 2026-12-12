@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 
 from .errors import ParseError
 
@@ -35,21 +36,23 @@ IOC_TYPES: tuple[str, ...] = (
     "file_path",
 )
 
-TYPE_ORDER: dict[str, int] = {name: index for index, name in enumerate(IOC_TYPES)}
+TYPE_ORDER: Mapping[str, int] = MappingProxyType({name: index for index, name in enumerate(IOC_TYPES)})
 
-TYPE_LABELS: dict[str, str] = {
-    "url": "URL",
-    "domain": "Domain",
-    "ipv4": "IPv4 address",
-    "ipv6": "IPv6 address",
-    "email": "E-mail address",
-    "btc_address": "Bitcoin address",
-    "md5": "MD5 hash",
-    "sha1": "SHA-1 hash",
-    "sha256": "SHA-256 hash",
-    "registry_key": "Registry key",
-    "file_path": "File path",
-}
+TYPE_LABELS: Mapping[str, str] = MappingProxyType(
+    {
+        "url": "URL",
+        "domain": "Domain",
+        "ipv4": "IPv4 address",
+        "ipv6": "IPv6 address",
+        "email": "E-mail address",
+        "btc_address": "Bitcoin address",
+        "md5": "MD5 hash",
+        "sha1": "SHA-1 hash",
+        "sha256": "SHA-256 hash",
+        "registry_key": "Registry key",
+        "file_path": "File path",
+    }
+)
 
 #: Hard cap for the ``value`` and ``raw`` fields of a single IOC.
 MAX_FIELD_LENGTH = 65536
@@ -61,7 +64,10 @@ def validate_confidence(value: object) -> float:
     """Return ``value`` as a float in [0.0, 1.0] or raise :class:`ParseError`."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ParseError("confidence must be a number")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError:  # an int beyond the float range
+        raise ParseError("confidence must be between 0.0 and 1.0") from None
     if not math.isfinite(result) or not 0.0 <= result <= 1.0:
         raise ParseError("confidence must be between 0.0 and 1.0")
     return result

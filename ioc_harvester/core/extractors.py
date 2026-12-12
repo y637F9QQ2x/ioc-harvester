@@ -9,15 +9,20 @@ character offsets equal byte offsets) and returns :class:`IOC` objects whose
 All patterns are ASCII-only, linear-time (no nested ambiguous quantifiers) and
 bounded by hard caps. Extractors never raise because of the *content* of the
 text; they raise :class:`ParseError` only for invalid arguments.
+
+Long texts are scanned in windows of :data:`SCAN_WINDOW` characters, so no
+single regex call holds the GIL for long; the results are identical to one
+scan over the whole text.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from types import MappingProxyType
 
 from . import validators as _v
-from .errors import ParseError
+from .errors import HarvestCancelled, ParseError
 from .models import IOC, normalize_types, sort_iocs, validate_confidence
 
 __all__ = [
@@ -91,17 +96,106 @@ def _keep_all(_ioc: IOC) -> bool:
 
 
 # --------------------------------------------------------------------------
+# Windowed scanning and cancellation
+# --------------------------------------------------------------------------
+
+#: Start positions covered by one regex call over a long text. Each call holds
+#: the GIL, so a whole 32 Mi-character text is never scanned in one call.
+SCAN_WINDOW = 1 << 20
+#: How far past its window one regex call may read. Every windowed pattern's
+#: longest match plus its lookahead is shorter: IPv4 15+2, hash 64+1, Base58
+#: 34+1, Bech32 90+1, domain 8127+2, e-mail 8192+2, Unix path 16384, home path
+#: 16385, URL scheme 8, registry hive 22+1, drive 2+1, UNC 257+1, environment
+#: variable 71+1 and IPv6 4096 (its lookahead stays inside those 4096).
+_SCAN_REACH = 1 << 15
+#: Characters scanned between two calls of ``should_cancel``.
+_POLL_INTERVAL = 1 << 18
+
+#: Receives the current scan position; raises :class:`HarvestCancelled` to stop.
+_Tick = Callable[[int], None]
+
+
+class _Ticker:
+    """Per-call cancellation check: polls ``should_cancel`` once per :data:`_POLL_INTERVAL` characters."""
+
+    __slots__ = ("_mark", "_should_cancel")
+
+    def __init__(self, should_cancel: Callable[[], bool]) -> None:
+        self._should_cancel = should_cancel
+        self._mark = 0
+
+    def __call__(self, position: int) -> None:
+        if position < self._mark:
+            self._mark = position  # the next pattern starts again at the beginning
+        elif position - self._mark >= _POLL_INTERVAL:
+            self._mark = position
+            if self._should_cancel():
+                raise HarvestCancelled("extraction cancelled by the caller")
+
+
+def _finditer(pattern: re.Pattern[str], s: str, tick: _Tick | None = None) -> Iterator[re.Match[str]]:
+    """The matches of ``pattern.finditer(s)``, found one window at a time.
+
+    ``re`` evaluates lookbehind and ``\\b`` against the characters before
+    ``pos``, and every call may read :data:`_SCAN_REACH` characters past its
+    window, more than any windowed pattern's longest match plus lookahead. The
+    matches that start inside a window are therefore exactly those of one
+    unbounded call, and the next window resumes where that call would.
+    """
+    size = len(s)
+    position = 0
+    while True:
+        window = position + SCAN_WINDOW
+        if window >= size:
+            for match in pattern.finditer(s, position):
+                if tick is not None:
+                    tick(match.start())
+                yield match
+            return
+        resume = window
+        for match in pattern.finditer(s, position, window + _SCAN_REACH):
+            if match.start() >= window:
+                break
+            if tick is not None:
+                tick(match.start())
+            yield match
+            resume = max(window, match.end())
+        position = resume
+        if tick is not None:
+            tick(position)
+
+
+def _search(
+    pattern: re.Pattern[str], s: str, position: int, tick: _Tick | None = None
+) -> re.Match[str] | None:
+    """``pattern.search(s, position)``, one window at a time (see :func:`_finditer`)."""
+    size = len(s)
+    while True:
+        if tick is not None:
+            tick(position)
+        window = position + SCAN_WINDOW
+        if window >= size:
+            return pattern.search(s, position)
+        match = pattern.search(s, position, window + _SCAN_REACH)
+        if match is not None and match.start() < window:
+            return match
+        position = window
+
+
+# --------------------------------------------------------------------------
 # IPv4
 # --------------------------------------------------------------------------
 
 _IPV4_RE = re.compile(r"(?<![0-9]\.)\b([0-9]{1,3}(?:\.[0-9]{1,3}){3})\b(?!\.[0-9])", re.ASCII)
 
 
-def _ipv4_impl(s: str, public_only: bool, limit: int, accept: _Accept = _keep_all) -> list[IOC]:
+def _ipv4_impl(
+    s: str, public_only: bool, limit: int, accept: _Accept = _keep_all, tick: _Tick | None = None
+) -> list[IOC]:
     out: list[IOC] = []
     if not limit or "." not in s:
         return out
-    for match in _IPV4_RE.finditer(s):
+    for match in _finditer(_IPV4_RE, s, tick):
         raw = match.group(1)
         try:
             value = _v.ipv4_to_int(raw)
@@ -138,7 +232,12 @@ def extract_ipv4(text: str, *, public_only: bool = False, limit: int = MAX_RESUL
 # IPv6
 # --------------------------------------------------------------------------
 
-_IPV6_RE = re.compile(r"(?<![0-9A-Za-z_:.])(?=[0-9A-Fa-f.]*:)[0-9A-Fa-f:.]+", re.ASCII)
+#: A run of hex digits, dots and colons that contains a colon. Runs are capped
+#: at 4096 characters so that a windowed scan can see a whole match; longer
+#: candidates (over 45 characters without dots) are rejected anyway.
+_IPV6_RE = re.compile(
+    r"(?<![0-9A-Za-z_:.])(?=[0-9A-Fa-f.]{0,4095}:)[0-9A-Fa-f:.]{1,4096}", re.ASCII
+)
 
 
 def _ipv6_value(candidate: str) -> tuple[int, str] | None:
@@ -155,12 +254,14 @@ def _ipv6_value(candidate: str) -> tuple[int, str] | None:
     return None
 
 
-def _ipv6_impl(s: str, public_only: bool, limit: int, accept: _Accept = _keep_all) -> list[IOC]:
+def _ipv6_impl(
+    s: str, public_only: bool, limit: int, accept: _Accept = _keep_all, tick: _Tick | None = None
+) -> list[IOC]:
     out: list[IOC] = []
     if not limit or s.count(":") < 2:
         return out
     length = len(s)
-    for match in _IPV6_RE.finditer(s):
+    for match in _finditer(_IPV6_RE, s, tick):
         start, end = match.span()
         if end < length and s[end] in _WORD_CHARS:
             continue  # glued to a word: "::1x", "fe80::zz"
@@ -210,6 +311,7 @@ _HOST_END = r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9-])"
 _DOMAIN_RE = re.compile(r"(?<![A-Za-z0-9_.-])(" + _HOST + r")" + _HOST_END, re.ASCII)
 
 #: TLDs that are also common file extensions (README.md, libc.so, setup.py, ...).
+#: Hand-written for this plugin.
 AMBIGUOUS_TLDS: frozenset[str] = frozenset(
     {
         "cab", "car", "cat", "cc", "java", "md", "mm", "mo", "mov", "pid", "pl",
@@ -241,8 +343,15 @@ def _preceded_by_path_separator(s: str, start: int) -> bool:
     return False
 
 
-def _domain_confidence(raw: str, labels: list[str]) -> float:
+def _tld_allowed(tld: str, tld_set: frozenset[str] | None) -> bool:
+    """``tld`` (lowercase) passes the caller's set, or the default rules when there is none."""
+    return _v.is_plausible_tld(tld) if tld_set is None else tld in tld_set
+
+
+def _domain_confidence(raw: str, labels: list[str], tld_set: frozenset[str] | None) -> float:
     confidence = 0.6
+    if tld_set is None and not _v.is_common_tld(labels[-1]):
+        confidence = 0.35  # a valid but less common TLD: also matches code (runtime.mallocgc)
     if raw != raw.lower():
         confidence = 0.35  # CamelCase is usually a namespace (System.Net)
     if labels[-1] in AMBIGUOUS_TLDS:
@@ -252,20 +361,22 @@ def _domain_confidence(raw: str, labels: list[str]) -> float:
     return confidence
 
 
-def _domains_impl(s: str, tld_set: frozenset[str], limit: int, accept: _Accept = _keep_all) -> list[IOC]:
+def _domains_impl(
+    s: str, tld_set: frozenset[str] | None, limit: int, accept: _Accept = _keep_all, tick: _Tick | None = None
+) -> list[IOC]:
     out: list[IOC] = []
     if not limit or "." not in s:
         return out
-    for match in _DOMAIN_RE.finditer(s):
+    for match in _finditer(_DOMAIN_RE, s, tick):
         raw = match.group(1)
         start = match.start(1)
         if len(raw) > 253 or _preceded_by_path_separator(s, start):
             continue
         value = raw.lower()
         labels = value.split(".")
-        if labels[-1] not in tld_set:
+        if not _tld_allowed(labels[-1], tld_set):
             continue
-        ioc = IOC("domain", value, start, _domain_confidence(raw, labels), raw)
+        ioc = IOC("domain", value, start, _domain_confidence(raw, labels, tld_set), raw)
         if accept(ioc):
             out.append(ioc)
             if len(out) >= limit:
@@ -276,11 +387,15 @@ def _domains_impl(s: str, tld_set: frozenset[str], limit: int, accept: _Accept =
 def extract_domains(
     text: str, tlds: Iterable[str] | None = None, *, limit: int = MAX_RESULTS
 ) -> list[IOC]:
-    """Host names whose last label is in ``tlds`` (default: :data:`validators.TLD_SET`).
+    """Host names whose last label can be a public TLD.
 
-    Values are lowercased. Names that are path components (preceded by ``\\`` or
-    a single ``/``) are skipped. Internationalized names are matched only in
-    punycode (``xn--``) form.
+    Without ``tlds`` the last label must pass :func:`validators.is_plausible_tld`
+    (alphabetic or ``xn--``; not a reserved name or a file extension), and names
+    whose TLD is not two letters, ``xn--``, ``onion`` or in
+    :data:`validators.COMMON_TLDS` get a lower confidence. With ``tlds`` the
+    last label must be one of them. Values are lowercased. Names that are path
+    components (preceded by ``\\`` or a single ``/``) are skipped.
+    Internationalized names are matched only in punycode (``xn--``) form.
     """
     return _domains_impl(_coerce_text(text), _v.normalize_tlds(tlds), _check_limit(limit))
 
@@ -322,17 +437,17 @@ def _valid_port(port: str) -> bool:
     return len(port) <= 5 and _DIGITS.issuperset(port) and int(port) <= 65535
 
 
-def _normalize_host(host: str, tld_set: frozenset[str]) -> str | None:
+def _normalize_host(host: str, tld_set: frozenset[str] | None) -> str | None:
     lowered = host.lower()
     if _v.is_valid_ipv4(lowered):
         return lowered
     bare = lowered[:-1] if lowered.endswith(".") else lowered
-    if _v.is_valid_hostname(bare) and "." in bare and bare.rsplit(".", 1)[1] in tld_set:
+    if _v.is_valid_hostname(bare) and "." in bare and _tld_allowed(bare.rsplit(".", 1)[1], tld_set):
         return lowered
     return None
 
 
-def _normalize_authority(authority: str, tld_set: frozenset[str]) -> str | None:
+def _normalize_authority(authority: str, tld_set: frozenset[str] | None) -> str | None:
     userinfo = ""
     at = authority.rfind("@")
     if at != -1:
@@ -360,13 +475,15 @@ def _normalize_authority(authority: str, tld_set: frozenset[str]) -> str | None:
     return userinfo + normalized + colon + port
 
 
-def _urls_impl(s: str, tld_set: frozenset[str], limit: int, accept: _Accept = _keep_all) -> list[IOC]:
+def _urls_impl(
+    s: str, tld_set: frozenset[str] | None, limit: int, accept: _Accept = _keep_all, tick: _Tick | None = None
+) -> list[IOC]:
     out: list[IOC] = []
     if not limit or "://" not in s:
         return out
     position = 0
     while len(out) < limit:
-        match = _URL_SCHEME_RE.search(s, position)
+        match = _search(_URL_SCHEME_RE, s, position, tick)
         if match is None:
             break
         body_start = match.end()
@@ -393,8 +510,9 @@ def extract_urls(
 ) -> list[IOC]:
     """``http://`` and ``https://`` URLs whose host is a valid domain, IPv4 or [IPv6].
 
-    Domain hosts must end in a known TLD (``tlds``, default
-    :data:`validators.TLD_SET`). The scheme and host are lowercased; the path
+    Domain hosts must end in a TLD that passes
+    :func:`validators.is_plausible_tld`, or one of ``tlds`` when it is given.
+    The scheme and host are lowercased; the path
     keeps its case. Trailing sentence punctuation and unbalanced closing
     brackets are trimmed. URLs nested in another URL are reported separately.
     """
@@ -410,18 +528,20 @@ _EMAIL_RE = re.compile(
 )
 
 
-def _emails_impl(s: str, tld_set: frozenset[str], limit: int, accept: _Accept = _keep_all) -> list[IOC]:
+def _emails_impl(
+    s: str, tld_set: frozenset[str] | None, limit: int, accept: _Accept = _keep_all, tick: _Tick | None = None
+) -> list[IOC]:
     out: list[IOC] = []
     if not limit or "@" not in s:
         return out
-    for match in _EMAIL_RE.finditer(s):
+    for match in _finditer(_EMAIL_RE, s, tick):
         local, domain = match.group(1), match.group(2)
         if local[0] == "." or local[-1] == "." or ".." in local:
             continue
         if len(domain) > 253 or len(local) + 1 + len(domain) > 254:
             continue
         domain = domain.lower()
-        if domain.rsplit(".", 1)[1] not in tld_set:
+        if not _tld_allowed(domain.rsplit(".", 1)[1], tld_set):
             continue
         ioc = IOC("email", local + "@" + domain, match.start(), 0.85, match.group(0))
         if accept(ioc):
@@ -434,9 +554,11 @@ def _emails_impl(s: str, tld_set: frozenset[str], limit: int, accept: _Accept = 
 def extract_emails(
     text: str, tlds: Iterable[str] | None = None, *, limit: int = MAX_RESULTS
 ) -> list[IOC]:
-    """``local@domain`` addresses; the domain must end in a known TLD.
+    """``local@domain`` addresses.
 
-    The domain part is lowercased; the local part keeps its case.
+    The domain must end in a TLD that passes :func:`validators.is_plausible_tld`,
+    or one of ``tlds`` when it is given. The domain part is lowercased; the
+    local part keeps its case.
     """
     return _emails_impl(_coerce_text(text), _v.normalize_tlds(tlds), _check_limit(limit))
 
@@ -446,8 +568,8 @@ def extract_emails(
 # --------------------------------------------------------------------------
 
 _HEX_RUN_RE = re.compile(r"(?<![A-Za-z0-9])[0-9A-Fa-f]{32,64}(?![A-Za-z0-9])", re.ASCII)
-_HASH_TYPES = {32: "md5", 40: "sha1", 64: "sha256"}
-_HASH_CONFIDENCE = {"md5": 0.6, "sha1": 0.65, "sha256": 0.7}
+_HASH_TYPES = MappingProxyType({32: "md5", 40: "sha1", 64: "sha256"})
+_HASH_CONFIDENCE = MappingProxyType({"md5": 0.6, "sha1": 0.65, "sha256": 0.7})
 _HEX_LETTERS = frozenset("abcdef")
 
 
@@ -457,11 +579,11 @@ def _looks_like_digest(value: str) -> bool:
     return bool(symbols & _DIGITS) and bool(symbols & _HEX_LETTERS) and len(symbols) >= 5
 
 
-def _hashes_impl(s: str, limit: int, accept: _Accept = _keep_all) -> list[IOC]:
+def _hashes_impl(s: str, limit: int, accept: _Accept = _keep_all, tick: _Tick | None = None) -> list[IOC]:
     out: list[IOC] = []
     if not limit or len(s) < 32:
         return out
-    for match in _HEX_RUN_RE.finditer(s):
+    for match in _finditer(_HEX_RUN_RE, s, tick):
         raw = match.group()
         kind = _HASH_TYPES.get(len(raw))
         if kind is None:
@@ -571,19 +693,21 @@ def _finalize_segments(segments: list[Segment], stop_re: re.Pattern[str]) -> lis
 # Registry keys
 # --------------------------------------------------------------------------
 
-_REGISTRY_ROOTS = {
-    "HKEY_LOCAL_MACHINE": "HKEY_LOCAL_MACHINE",
-    "HKLM": "HKEY_LOCAL_MACHINE",
-    "HKEY_CURRENT_USER": "HKEY_CURRENT_USER",
-    "HKCU": "HKEY_CURRENT_USER",
-    "HKEY_CLASSES_ROOT": "HKEY_CLASSES_ROOT",
-    "HKCR": "HKEY_CLASSES_ROOT",
-    "HKEY_USERS": "HKEY_USERS",
-    "HKU": "HKEY_USERS",
-    "HKEY_CURRENT_CONFIG": "HKEY_CURRENT_CONFIG",
-    "HKCC": "HKEY_CURRENT_CONFIG",
-    "HKEY_PERFORMANCE_DATA": "HKEY_PERFORMANCE_DATA",
-}
+_REGISTRY_ROOTS = MappingProxyType(
+    {
+        "HKEY_LOCAL_MACHINE": "HKEY_LOCAL_MACHINE",
+        "HKLM": "HKEY_LOCAL_MACHINE",
+        "HKEY_CURRENT_USER": "HKEY_CURRENT_USER",
+        "HKCU": "HKEY_CURRENT_USER",
+        "HKEY_CLASSES_ROOT": "HKEY_CLASSES_ROOT",
+        "HKCR": "HKEY_CLASSES_ROOT",
+        "HKEY_USERS": "HKEY_USERS",
+        "HKU": "HKEY_USERS",
+        "HKEY_CURRENT_CONFIG": "HKEY_CURRENT_CONFIG",
+        "HKCC": "HKEY_CURRENT_CONFIG",
+        "HKEY_PERFORMANCE_DATA": "HKEY_PERFORMANCE_DATA",
+    }
+)
 _REGISTRY_ROOT_RE = re.compile(
     r"(?<![A-Za-z0-9_])(HKEY_LOCAL_MACHINE|HKEY_CURRENT_USER|HKEY_CLASSES_ROOT|"
     r"HKEY_CURRENT_CONFIG|HKEY_PERFORMANCE_DATA|HKEY_USERS|HKLM|HKCU|HKCR|HKCC|HKU)"
@@ -593,13 +717,13 @@ _REGISTRY_ROOT_RE = re.compile(
 _REGISTRY_SEGMENT_RE = re.compile(r"\\{1,2}([^\x00-\x1f\x7f\\\"'<>|`]{1,255})", re.ASCII)
 
 
-def _registry_impl(s: str, limit: int, accept: _Accept = _keep_all) -> list[IOC]:
+def _registry_impl(s: str, limit: int, accept: _Accept = _keep_all, tick: _Tick | None = None) -> list[IOC]:
     out: list[IOC] = []
     if not limit or "\\" not in s:
         return out
     position = 0
     while len(out) < limit:
-        match = _REGISTRY_ROOT_RE.search(s, position)
+        match = _search(_REGISTRY_ROOT_RE, s, position, tick)
         if match is None:
             break
         position = match.end()
@@ -662,11 +786,12 @@ def _windows_paths(
     kind: str,
     limit: int,
     accept: _Accept = _keep_all,
+    tick: _Tick | None = None,
 ) -> list[IOC]:
     out: list[IOC] = []
     position = 0
     while len(out) < limit:
-        match = prefix_re.search(s, position)
+        match = _search(prefix_re, s, position, tick)
         if match is None:
             break
         position = match.end()
@@ -691,11 +816,16 @@ def _windows_paths(
 
 
 def _unix_paths(
-    s: str, pattern: re.Pattern[str], min_slashes: int, limit: int, accept: _Accept = _keep_all
+    s: str,
+    pattern: re.Pattern[str],
+    min_slashes: int,
+    limit: int,
+    accept: _Accept = _keep_all,
+    tick: _Tick | None = None,
 ) -> list[IOC]:
     out: list[IOC] = []
     length = len(s)
-    for match in pattern.finditer(s):
+    for match in _finditer(pattern, s, tick):
         start, end = match.span(1)
         if end < length:
             following = s[end]
@@ -718,21 +848,21 @@ def _unix_paths(
     return out
 
 
-def _file_paths_impl(s: str, limit: int, accept: _Accept = _keep_all) -> list[IOC]:
+def _file_paths_impl(s: str, limit: int, accept: _Accept = _keep_all, tick: _Tick | None = None) -> list[IOC]:
     if not limit:
         return []
     found: list[IOC] = []
     if "\\" in s or "/" in s:
         if ":" in s:
-            found += _windows_paths(s, _DRIVE_RE, _WIN_SEGMENT_RE, "drive", limit, accept)
+            found += _windows_paths(s, _DRIVE_RE, _WIN_SEGMENT_RE, "drive", limit, accept, tick)
         if "\\\\" in s:
-            found += _windows_paths(s, _UNC_RE, _UNC_SEGMENT_RE, "unc", limit, accept)
+            found += _windows_paths(s, _UNC_RE, _UNC_SEGMENT_RE, "unc", limit, accept, tick)
         if "%" in s:
-            found += _windows_paths(s, _ENV_RE, _WIN_SEGMENT_RE, "env", limit, accept)
+            found += _windows_paths(s, _ENV_RE, _WIN_SEGMENT_RE, "env", limit, accept, tick)
     if "/" in s:
-        found += _unix_paths(s, _UNIX_RE, 2, limit, accept)
+        found += _unix_paths(s, _UNIX_RE, 2, limit, accept, tick)
         if "~/" in s:
-            found += _unix_paths(s, _HOME_RE, 1, limit, accept)
+            found += _unix_paths(s, _HOME_RE, 1, limit, accept, tick)
     return sort_iocs(found)[:limit]
 
 
@@ -760,11 +890,11 @@ _BECH32_ADDRESS_RE = re.compile(
 )
 
 
-def _btc_impl(s: str, limit: int, accept: _Accept = _keep_all) -> list[IOC]:
+def _btc_impl(s: str, limit: int, accept: _Accept = _keep_all, tick: _Tick | None = None) -> list[IOC]:
     out: list[IOC] = []
     if not limit or len(s) < 14:
         return out
-    for match in _BASE58_ADDRESS_RE.finditer(s):
+    for match in _finditer(_BASE58_ADDRESS_RE, s, tick):
         raw = match.group()
         if _v.is_btc_address(raw):
             ioc = IOC("btc_address", raw, match.start(), 0.95, raw)
@@ -772,7 +902,7 @@ def _btc_impl(s: str, limit: int, accept: _Accept = _keep_all) -> list[IOC]:
                 out.append(ioc)
                 if len(out) >= limit:
                     return out
-    for match in _BECH32_ADDRESS_RE.finditer(s):
+    for match in _finditer(_BECH32_ADDRESS_RE, s, tick):
         raw = match.group()
         if _v.is_btc_address(raw):
             ioc = IOC("btc_address", raw.lower(), match.start(), 0.95, raw)
@@ -797,18 +927,19 @@ def extract_btc_addresses(text: str, *, limit: int = MAX_RESULTS) -> list[IOC]:
 # Everything at once
 # --------------------------------------------------------------------------
 
-_Family = Callable[[str, frozenset[str], bool, int, _Accept], list[IOC]]
+#: ``(text, tlds, public_only, limit, accept, tick=None) -> results`` for one family of types.
+_Family = Callable[..., list[IOC]]
 
 _FAMILIES: tuple[tuple[frozenset[str], _Family], ...] = (
-    (frozenset({"url"}), lambda s, t, p, n, a: _urls_impl(s, t, n, a)),
-    (frozenset({"domain"}), lambda s, t, p, n, a: _domains_impl(s, t, n, a)),
-    (frozenset({"ipv4"}), lambda s, t, p, n, a: _ipv4_impl(s, p, n, a)),
-    (frozenset({"ipv6"}), lambda s, t, p, n, a: _ipv6_impl(s, p, n, a)),
-    (frozenset({"email"}), lambda s, t, p, n, a: _emails_impl(s, t, n, a)),
-    (frozenset({"btc_address"}), lambda s, t, p, n, a: _btc_impl(s, n, a)),
-    (frozenset({"md5", "sha1", "sha256"}), lambda s, t, p, n, a: _hashes_impl(s, n, a)),
-    (frozenset({"registry_key"}), lambda s, t, p, n, a: _registry_impl(s, n, a)),
-    (frozenset({"file_path"}), lambda s, t, p, n, a: _file_paths_impl(s, n, a)),
+    (frozenset({"url"}), lambda s, t, p, n, a, k=None: _urls_impl(s, t, n, a, k)),
+    (frozenset({"domain"}), lambda s, t, p, n, a, k=None: _domains_impl(s, t, n, a, k)),
+    (frozenset({"ipv4"}), lambda s, t, p, n, a, k=None: _ipv4_impl(s, p, n, a, k)),
+    (frozenset({"ipv6"}), lambda s, t, p, n, a, k=None: _ipv6_impl(s, p, n, a, k)),
+    (frozenset({"email"}), lambda s, t, p, n, a, k=None: _emails_impl(s, t, n, a, k)),
+    (frozenset({"btc_address"}), lambda s, t, p, n, a, k=None: _btc_impl(s, n, a, k)),
+    (frozenset({"md5", "sha1", "sha256"}), lambda s, t, p, n, a, k=None: _hashes_impl(s, n, a, k)),
+    (frozenset({"registry_key"}), lambda s, t, p, n, a, k=None: _registry_impl(s, n, a, k)),
+    (frozenset({"file_path"}), lambda s, t, p, n, a, k=None: _file_paths_impl(s, n, a, k)),
 )
 
 
@@ -821,15 +952,21 @@ def extract_all(
     min_confidence: float = 0.0,
     limit: int = MAX_RESULTS,
     accept: Callable[[IOC], bool] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> list[IOC]:
     """Run every selected extractor and return the results sorted by offset.
 
     ``types`` restricts the IOC types (names from :data:`models.IOC_TYPES`),
-    ``tlds`` replaces the TLD set for domains, URLs and e-mail addresses, and
+    ``tlds`` replaces the default TLD rules for domains, URLs and e-mail
+    addresses with a fixed set, and
     ``min_confidence`` drops weaker results. ``accept``, when given, is called
     once for every candidate that passes those filters and drops it by
     returning False. ``limit`` caps the total count of results that pass
     every filter.
+
+    ``should_cancel``, when given, is called about once per 256 Ki characters
+    scanned (never for shorter texts); when it returns True the call raises
+    :class:`HarvestCancelled`.
     """
     s = _coerce_text(text)
     wanted = normalize_types(types)
@@ -839,6 +976,9 @@ def extract_all(
     cap = _check_limit(limit)
     if accept is not None and not callable(accept):
         raise ParseError("accept must be callable or None")
+    if should_cancel is not None and not callable(should_cancel):
+        raise ParseError("should_cancel must be callable or None")
+    tick = None if should_cancel is None else _Ticker(should_cancel)
 
     def keep(ioc: IOC) -> bool:
         # Filtering inside the extractors lets ``limit`` count only kept results.
@@ -850,5 +990,5 @@ def extract_all(
         if remaining <= 0:
             break
         if wanted & family_types:
-            results.extend(run(s, tld_set, public, remaining, keep))
+            results.extend(run(s, tld_set, public, remaining, keep, tick))
     return sort_iocs(results)

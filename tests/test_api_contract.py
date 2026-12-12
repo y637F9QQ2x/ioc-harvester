@@ -126,6 +126,7 @@ def test_background_task_thread():
     [
         ("register_group", ["group", "title"]),
         ("register_setting", ["key", "properties"]),
+        ("contains", ["key"]),
         ("get_bool", ["key", "resource"]),
         ("get_double", ["key", "resource"]),
         ("get_string_list", ["key", "resource"]),
@@ -135,6 +136,13 @@ def test_settings_signatures(method, expected):
     real = _params(_function(_class(_tree("settings.py"), "Settings").body, method))
     assert real[: len(expected)] == expected
     _assert_prefix(expected, getattr(fake.Settings, method))
+
+
+def test_settings_schema_documents_the_properties_the_plugin_uses():
+    """The settings migration relies on "aliases"; "ignore" and "precision" shape the UI."""
+    source = (BINDINGS / "settings.py").read_text(encoding="utf-8")  # type: ignore[operator]
+    for name in ("aliases", "ignore", "precision", "minValue", "maxValue"):
+        assert f'"{name}"' in source, name
 
 
 @pytest.mark.parametrize(

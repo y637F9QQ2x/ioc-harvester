@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 import sys
 from array import array
+from collections.abc import Mapping
+from types import MappingProxyType
 
 from .errors import ParseError
 
@@ -35,13 +37,15 @@ SUPPORTED_ENCODINGS: tuple[str, ...] = (
 )
 
 #: Bytes per character for the fixed-width encodings.
-FIXED_WIDTH: dict[str, int] = {
-    "latin-1": 1,
-    "utf-16-le": 2,
-    "utf-16-be": 2,
-    "utf-32-le": 4,
-    "utf-32-be": 4,
-}
+FIXED_WIDTH: Mapping[str, int] = MappingProxyType(
+    {
+        "latin-1": 1,
+        "utf-16-le": 2,
+        "utf-16-be": 2,
+        "utf-32-le": 4,
+        "utf-32-be": 4,
+    }
+)
 
 #: Hard cap on the size of a single decode.
 MAX_DECODE_BYTES = 64 * 1024 * 1024
