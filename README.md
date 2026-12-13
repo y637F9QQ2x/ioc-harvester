@@ -212,8 +212,12 @@ thanks to their authors:
 - [CyberChef](https://github.com/gchq/CyberChef) by GCHQ (Apache-2.0) offers
   operations that extract URLs, domains, IP addresses and e-mail addresses
   and that defang URLs and IP addresses.
+- [IoC Ninja](https://github.com/CX330Blake/ioc_ninja) by CX330 (MIT)
+  extracts indicators of compromise from a binary inside Binary Ninja.
 
-These are mature projects with a much wider scope. IOC Harvester is a small,
+iocextract, ioc-finder, MSTICPy and CyberChef are mature projects with a much
+wider scope, and IoC Ninja is a fellow Binary Ninja plugin that covers similar
+ground. IOC Harvester is a small,
 independent helper that brings basic extraction to the strings and
 selections of a Binary Ninja view. No code from these projects is used; this
 implementation follows the public specifications it names: the RFCs for host
@@ -222,6 +226,13 @@ BIP 350 (Pieter Wuille) for Bech32 and Bech32m addresses, and the OASIS STIX
 2.1 specification for the bundle export. This plugin is not affiliated with
 or endorsed by these projects, their authors or the authors of those
 specifications.
+
+Where it overlaps IoC Ninja, IOC Harvester adds a STIX 2.1 bundle export
+alongside CSV and JSON,
+decoding of an IPv4 address and port held as a numeric constant in either
+byte order, scanning of the raw bytes of a selection for ASCII and UTF-16
+text, and Base58Check and Bech32 or Bech32m validation for Bitcoin
+addresses.
 
 ## Development
 
