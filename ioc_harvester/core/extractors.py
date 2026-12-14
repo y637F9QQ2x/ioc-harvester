@@ -758,19 +758,39 @@ def extract_registry_keys(text: str, *, limit: int = MAX_RESULTS) -> list[IOC]:
 # File paths
 # --------------------------------------------------------------------------
 
-_WIN_SEGMENT_CHARS = r"[^\x00-\x1f\x7f\\/:?\"<>|'`]"
+_ENV_NAME = r"[A-Za-z_][A-Za-z0-9_]{0,63}(?:\(x86\))?"
+#: A ``;`` or ``,`` that starts the next entry of a path list (``PATH`` values,
+#: ``C:\a.dll;D:\b.dll``, ``%TEMP%\x;%APPDATA%\y``): a drive or an environment
+#: variable follows it. A segment never takes it in, so the next path is found
+#: on its own; a name such as ``a;b.txt`` keeps its separator.
+_WIN_LIST_SEPARATOR = r"[;,](?:[A-Za-z]:|%" + _ENV_NAME + "%)"
+_WIN_SEGMENT_CHARS = r"(?:(?!" + _WIN_LIST_SEPARATOR + r")[^\x00-\x1f\x7f\\/:?\"<>|'`])"
 _WIN_SEGMENT_RE = re.compile(r"(?:\\{1,2}|/)(" + _WIN_SEGMENT_CHARS + r"{1,255})", re.ASCII)
 _UNC_SEGMENT_RE = re.compile(r"\\(" + _WIN_SEGMENT_CHARS + r"{1,255})", re.ASCII)
 _DRIVE_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]):(?=[\\/])", re.ASCII)
 _UNC_RE = re.compile(r"(?<![\\A-Za-z0-9])\\\\([A-Za-z0-9._$-]{1,255})(?=\\)", re.ASCII)
-_ENV_RE = re.compile(
-    r"(?<![A-Za-z0-9%])%([A-Za-z_][A-Za-z0-9_]{0,63}(?:\(x86\))?)%(?=[\\/])", re.ASCII
-)
+_ENV_RE = re.compile(r"(?<![A-Za-z0-9%])%(" + _ENV_NAME + r")%(?=[\\/])", re.ASCII)
 _UNIX_SEGMENT_CLASS = r"[A-Za-z0-9._+~%@,=$-]"
 _UNIX_SEGMENT_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+~%@,=$-"
 )
-_UNIX_LOOKBEHIND = r"(?<![A-Za-z0-9_.:/\\~%$@+-])"
+#: ``:`` may precede a Unix path (``PATH=/a/b:/c/d``, ``$PATH:/tmp/x``); only
+#: a drive colon (``C:/x``, reported by the drive extractor) is skipped, in
+#: :func:`_unix_paths`. URL bodies stay excluded by ``/`` and ``//``.
+_UNIX_LOOKBEHIND = r"(?<![A-Za-z0-9_./\\~%$@+-])"
+_ASCII_LETTERS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+_ASCII_ALNUM = _ASCII_LETTERS | frozenset("0123456789")
+
+
+def _after_drive_colon(s: str, start: int) -> bool:
+    """Whether ``s[start]`` follows a drive prefix such as ``C:`` (as :data:`_DRIVE_RE` matches it)."""
+    return (
+        start >= 2
+        and s[start] == "/"
+        and s[start - 1] == ":"
+        and s[start - 2] in _ASCII_LETTERS
+        and (start < 3 or s[start - 3] not in _ASCII_ALNUM)
+    )
 _UNIX_RE = re.compile(
     _UNIX_LOOKBEHIND + r"((?:/" + _UNIX_SEGMENT_CLASS + r"{1,255}){2,64})", re.ASCII
 )
@@ -827,6 +847,8 @@ def _unix_paths(
     length = len(s)
     for match in _finditer(pattern, s, tick):
         start, end = match.span(1)
+        if _after_drive_colon(s, start):
+            continue  # "C:/x" is a drive path
         if end < length:
             following = s[end]
             if following in _UNIX_SEGMENT_CHARS:

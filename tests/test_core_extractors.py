@@ -436,6 +436,54 @@ def test_two_paths_on_one_line():
     assert found == [r"C:\x.exe"]
 
 
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        (r"C:\a.dll;C:\b.dll", [r"C:\a.dll", r"C:\b.dll"]),
+        (r"C:\a.dll,D:\b.dll", [r"C:\a.dll", r"D:\b.dll"]),
+        (
+            r"C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem",
+            [r"C:\Windows\System32", r"C:\Windows", r"C:\Windows\System32\Wbem"],
+        ),
+        (r"PATH=C:\Python\;C:\Python\Scripts\;", [r"C:\Python", r"C:\Python\Scripts"]),
+        (r"C:\a\b;D:", [r"C:\a\b"]),
+        (r"%TEMP%\x.exe;%APPDATA%\y.dll", [r"%TEMP%\x.exe", r"%APPDATA%\y.dll"]),
+        (
+            r"%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem",
+            [r"%SystemRoot%\system32", r"%SystemRoot%\System32\Wbem"],
+        ),
+        (r"\\srv\share\a;C:\b\c", [r"\\srv\share\a", r"C:\b\c"]),
+        # A separator that starts no new path stays part of the name.
+        (r"C:\dir\a;b.txt", [r"C:\dir\a;b.txt"]),
+        (r"C:\dir\a,b;c.txt", [r"C:\dir\a,b;c.txt"]),
+    ],
+)
+def test_windows_path_lists(text, expected):
+    assert values(x.extract_file_paths, text) == expected
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("export PATH=$PATH:/tmp/.x/bin", ["/tmp/.x/bin"]),
+        (
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin"],
+        ),
+        ("LD_LIBRARY_PATH=/opt/evil/lib:/usr/lib/x", ["/opt/evil/lib", "/usr/lib/x"]),
+        ("/tmp/a.sh:/tmp/b.sh", ["/tmp/a.sh", "/tmp/b.sh"]),
+        ("PATH=$PATH:~/bin/x", ["~/bin/x"]),
+        # A drive colon still belongs to the drive extractor, URL bodies stay out.
+        ("c:/users/public/a.dll", [r"c:\users\public\a.dll"]),
+        ("see C:/a/b", [r"C:\a\b"]),
+        ("file:///etc/passwd", []),
+        ("http://x.com/a/b", []),
+    ],
+)
+def test_unix_path_lists(text, expected):
+    assert values(x.extract_file_paths, text) == expected
+
+
 def test_windows_path_length_cap():
     path = "C:" + ("\\" + "d" * 200) * 6
     assert run(x.extract_file_paths, path) == []

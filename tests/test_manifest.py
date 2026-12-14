@@ -82,7 +82,7 @@ def test_values(manifest):
 
 def test_version(manifest):
     assert re.fullmatch(r"\d+\.\d+\.\d+", manifest["version"])
-    assert manifest["version"] == "1.0.2" == ioc_harvester.__version__
+    assert manifest["version"] == "1.0.3" == ioc_harvester.__version__
 
 
 def test_name_has_no_forbidden_words(manifest):
