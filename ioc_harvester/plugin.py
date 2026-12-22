@@ -11,6 +11,7 @@ from binaryninja import interaction
 
 from .bn_adapter import (
     MAX_RANGE_BYTES,
+    MAX_STRING_BYTES,
     describe_address,
     harvest_view,
     range_blobs,
@@ -20,6 +21,7 @@ from .bn_adapter import (
 from .core import config
 from .core.errors import ParseError
 from .core.exporters import EXPORT_FORMATS, render_export, to_text_report
+from .core.extractors import MAX_PATH_LENGTH, MAX_REGISTRY_LENGTH, MAX_SEGMENTS, MAX_URL_BODY
 from .core.harvest import HarvestOptions, HarvestResult, harvest
 from .core.ip_render import describe_ipv4_value
 from .core.models import IOC_TYPES
@@ -98,10 +100,38 @@ def _settings_for(bv: object) -> tuple[HarvestOptions, bool]:
     return options, defang_report
 
 
-def _show_report(bv: object, result: HarvestResult, notes: list[str], defang_report: bool) -> None:
+def _completeness_notes(result: HarvestResult) -> list[str]:
+    """One note per way in which ``result`` may be missing IOCs (empty when it is complete)."""
+    notes = []
     if result.truncated:
-        notes.append("Result limit reached: the list is incomplete.")
-    report = to_text_report(result.iocs, defang_values=defang_report, notes=notes)
+        notes.append(f"Result limit reached: at least {len(result.iocs)} IOC(s) exist; the list is incomplete.")
+    if result.blobs_cut:
+        notes.append(
+            f"{result.blobs_cut} string(s) were not scanned in full (longer than "
+            f"{MAX_STRING_BYTES} bytes, or not fully readable)."
+        )
+    if result.oversize_skipped:
+        notes.append(
+            f"{result.oversize_skipped} candidate(s) over the length limits were skipped (URL part after "
+            f"'://' over {MAX_URL_BODY} characters, registry key over {MAX_REGISTRY_LENGTH} or path over "
+            f"{MAX_PATH_LENGTH} characters, path segment over 255 characters or more than {MAX_SEGMENTS} segments)."
+        )
+    return notes
+
+
+def _warn_all(notes: list[str]) -> None:
+    for note in notes:
+        _log("warn", note)
+
+
+def _count(result: HarvestResult, incomplete: bool) -> str:
+    return f"at least {len(result.iocs)}" if incomplete else str(len(result.iocs))
+
+
+def _show_report(
+    bv: object, result: HarvestResult, notes: list[str], defang_report: bool, incomplete: bool
+) -> None:
+    report = to_text_report(result.iocs, defang_values=defang_report, notes=notes, incomplete=incomplete)
     interaction.show_plain_text_report("IOC Harvester - " + view_name(bv), report)
 
 
@@ -126,8 +156,10 @@ def harvest_strings(bv: object) -> HarvestTask:
             _log("warn", "string harvest cancelled")
             return
         notes = [f"Binary: {view_name(bv)}", f"Strings scanned: {result.blobs_scanned}"]
-        _show_report(bv, result, notes + _option_notes(options), defang_report)
-        _log("info", f"{len(result.iocs)} IOC(s) from {result.blobs_scanned} strings")
+        missing = _completeness_notes(result)
+        _warn_all(missing)
+        _show_report(bv, result, notes + _option_notes(options) + missing, defang_report, bool(missing))
+        _log("info", f"{_count(result, bool(missing))} IOC(s) from {result.blobs_scanned} strings")
 
     task = HarvestTask("harvest strings", work)
     task.start()
@@ -157,12 +189,15 @@ def harvest_selection(bv: object, address: int, length: int) -> HarvestTask:
             _log("warn", "selection harvest cancelled")
             return
         notes = [f"Binary: {view_name(bv)}", f"Range: {address:#x}-{address + length:#x}"]
+        missing = []
         if length > MAX_RANGE_BYTES:
-            notes.append(f"Only the first {MAX_RANGE_BYTES} bytes were scanned.")
+            missing.append(f"Only the first {MAX_RANGE_BYTES} bytes were scanned.")
         if read < min(length, MAX_RANGE_BYTES):
-            notes.append(f"Only {read:#x} of {length:#x} bytes could be read and were scanned.")
-        _show_report(bv, result, notes + _option_notes(options), defang_report)
-        _log("info", f"{len(result.iocs)} IOC(s) in {address:#x}+{length:#x}")
+            missing.append(f"Only {read:#x} of {length:#x} bytes could be read and were scanned.")
+        missing += _completeness_notes(result)
+        _warn_all(missing)
+        _show_report(bv, result, notes + missing + _option_notes(options), defang_report, bool(missing))
+        _log("info", f"{_count(result, bool(missing))} IOC(s) in {address:#x}+{length:#x}")
 
     task = HarvestTask("harvest selection", work)
     task.start()
@@ -195,11 +230,13 @@ def export_iocs(bv: object, fmt: str) -> HarvestTask | None:
         if result.cancelled:
             _log("warn", "export cancelled; nothing written")
             return
-        text = render_export(result.iocs, fmt)
+        missing = _completeness_notes(result)
+        text = render_export(result.iocs, fmt, notes=missing)
         with open(path, "w", encoding="utf-8", newline="") as handle:
             handle.write(text)
-        note = " (result limit reached)" if result.truncated else ""
-        _log("info", f"wrote {len(result.iocs)} IOC(s) as {label} to {path}{note}")
+        _warn_all(missing)
+        note = " (incomplete; the export says why)" if missing else ""
+        _log("info", f"wrote {_count(result, bool(missing))} IOC(s) as {label} to {path}{note}")
 
     task = HarvestTask("export " + label, work)
     task.start()

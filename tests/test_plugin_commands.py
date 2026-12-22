@@ -191,3 +191,118 @@ def test_decode_integer(view):
     assert plugin.decode_integer(view) is None
     assert plugin.decode_integer(view) is None
     assert "does not fit" in bn.MESSAGES[-1][1]
+
+
+# --------------------------------------------------------------------------
+# Incomplete harvests: warned, noted in the report and in every export
+# --------------------------------------------------------------------------
+
+
+def _warnings() -> list[str]:
+    return [message for level, message in bn.LOG if level == "warn"]
+
+
+def _limit_results(monkeypatch, limit: int) -> None:
+    real = bn_adapter.read_settings
+
+    def limited(view=None, settings=None):
+        options, defang_report, warnings = real(view, settings)
+        return plugin.HarvestOptions(
+            types=options.types,
+            min_confidence=options.min_confidence,
+            public_only=options.public_only,
+            dedupe=options.dedupe,
+            max_results=limit,
+        ), defang_report, warnings
+
+    monkeypatch.setattr(plugin, "read_settings", limited)
+
+
+def test_truncated_harvest_warns_and_says_at_least(view, settings, monkeypatch):
+    _limit_results(monkeypatch, 1)
+    task = plugin.harvest_strings(view)
+    assert task.result.truncated and len(task.result.iocs) == 1
+    text = report_text()
+    assert "Result limit reached: at least 1 IOC(s) exist; the list is incomplete." in text
+    assert "At least 1 IOC(s)" in text
+    assert any("Result limit reached" in message for message in _warnings())
+    assert any(level == "info" and "at least 1 IOC(s) from" in message for level, message in bn.LOG)
+
+
+@pytest.mark.parametrize("fmt", ["json", "csv", "stix"])
+def test_truncated_export_is_marked_incomplete(view, settings, tmp_path, monkeypatch, fmt):
+    _limit_results(monkeypatch, 1)
+    target = tmp_path / ("out." + fmt)
+    bn.ANSWERS["save_filename"].append(str(target))
+    task = plugin.export_iocs(view, fmt)
+    assert task.result.truncated
+    content = target.read_text(encoding="utf-8")
+    if fmt == "json":
+        data = json.loads(content)
+        assert data["incomplete"] is True and len(data["iocs"]) == 1
+        assert any("at least 1 IOC(s)" in note for note in data["notes"])
+    elif fmt == "csv":
+        rows = list(csv.reader(io.StringIO(content, newline="")))
+        assert rows[-1][0].startswith("# Result limit reached: at least 1 IOC(s)")
+    else:
+        notes = [obj for obj in json.loads(content)["objects"] if obj["type"] == "note"]
+        assert len(notes) == 1 and "at least 1 IOC(s)" in notes[0]["content"]
+    assert any("Result limit reached" in message for message in _warnings())
+    assert any(level == "info" and "wrote at least 1 IOC(s)" in message for level, message in bn.LOG)
+
+
+def test_complete_export_has_no_notes(view, settings, tmp_path):
+    target = tmp_path / "out.json"
+    bn.ANSWERS["save_filename"].append(str(target))
+    plugin.export_json(view)
+    assert isinstance(json.loads(target.read_text(encoding="utf-8")), list)
+    assert not any("incomplete" in message for message in _warnings())
+
+
+def test_cut_strings_are_warned_and_noted(settings, tmp_path, monkeypatch):
+    monkeypatch.setattr(bn_adapter, "MAX_STRING_BYTES", 8)
+    data = b"8.8.8.8 45.33.32.156\x00"
+    cut_view = bn.FakeBinaryView(
+        data, start=BASE, filename="/samples/dropper.exe", strings=[(bn.StringType.AsciiString, BASE, 20)]
+    )
+    plugin.harvest_strings(cut_view)
+    assert "1 string(s) were not scanned in full" in report_text()
+    assert "At least 1 IOC(s)" in report_text()
+    assert any("1 string(s) were not scanned in full" in message for message in _warnings())
+    target = tmp_path / "out.json"
+    bn.ANSWERS["save_filename"].append(str(target))
+    plugin.export_json(cut_view)
+    data_out = json.loads(target.read_text(encoding="utf-8"))
+    assert data_out["incomplete"] and any("not scanned in full" in note for note in data_out["notes"])
+
+
+def test_oversize_candidates_are_warned_and_noted(settings, tmp_path):
+    long_url = b"http://evil.evilcdn.com/" + b"A" * 2100
+    long_view = bn.FakeBinaryView(
+        b"\x00" + long_url + b"\x00",
+        start=BASE,
+        filename="/samples/dropper.exe",
+        strings=[(bn.StringType.AsciiString, BASE + 1, len(long_url))],
+    )
+    task = plugin.harvest_strings(long_view)
+    assert task.result.oversize_skipped == 1
+    assert "1 candidate(s) over the length limits were skipped" in report_text()
+    assert any("over the length limits" in message for message in _warnings())
+    target = tmp_path / "out.csv"
+    bn.ANSWERS["save_filename"].append(str(target))
+    plugin.export_csv(long_view)
+    rows = list(csv.reader(io.StringIO(target.read_text(encoding="utf-8"), newline="")))
+    assert rows[-1][0].startswith("# 1 candidate(s) over the length limits were skipped")
+
+
+def test_selection_cut_is_warned(view, settings, monkeypatch):
+    monkeypatch.setattr(plugin, "MAX_RANGE_BYTES", 16)
+    monkeypatch.setattr(bn_adapter, "MAX_RANGE_BYTES", 16)
+    plugin.harvest_selection(view, BASE, len(TEXT))
+    assert any("Only the first 16 bytes were scanned." in message for message in _warnings())
+    assert "At least" in report_text() or "the scan was incomplete" in report_text()
+
+
+def test_selection_short_read_is_warned(view, settings):
+    plugin.harvest_selection(view, BASE, len(TEXT) + 0x100)
+    assert any("could be read and were scanned" in message for message in _warnings())

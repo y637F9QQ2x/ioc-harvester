@@ -82,7 +82,7 @@ def test_values(manifest):
 
 def test_version(manifest):
     assert re.fullmatch(r"\d+\.\d+\.\d+", manifest["version"])
-    assert manifest["version"] == "1.0.3" == ioc_harvester.__version__
+    assert manifest["version"] == "1.0.4" == ioc_harvester.__version__
 
 
 def test_name_has_no_forbidden_words(manifest):
@@ -106,6 +106,25 @@ def test_project_files():
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
     for entry in ("__pycache__/", "*.pyc", ".pytest_cache/", "*.bndb", "dist/", "*.egg-info/"):
         assert entry in gitignore
+
+
+def test_gitattributes_forces_lf():
+    assert (ROOT / ".gitattributes").read_bytes() == b"* text=auto eol=lf\n"
+
+
+def test_ci_matrix_is_ubuntu_and_windows_on_python_310_to_313():
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "macos" not in ci.lower()
+    assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
+    assert "fail-fast: false" in ci
+    assert "python -m coverage run -m pytest tests/ -v" in ci
+    assert "python -m coverage report" in ci
+
+
+def test_release_workflow_uses_vector35_plugin_actions():
+    release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "uses: Vector35/plugin_actions@v1" in release
 
 
 def test_readme_documents_exactly_the_registered_commands():

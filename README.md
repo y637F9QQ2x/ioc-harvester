@@ -139,6 +139,14 @@ under the old names keep applying after an upgrade.
 Lone surrogates (undecodable UTF-8 bytes or broken UTF-16 in a string) become
 U+FFFD in every format.
 
+When the export may be incomplete (the result limit was reached, a string was
+not scanned in full, or candidates over the length limits were skipped), the
+file says so: the JSON output becomes an object `{"incomplete": true,
+"notes": [...], "iocs": [...]}`, the CSV output ends with one row per note
+whose first cell starts with `# `, and the STIX bundle carries a `note`
+object whose `content` holds the notes. The same notes are logged as
+warnings and shown in the report, where the count reads "At least N IOC(s)".
+
 ## Python API
 
 The extraction logic is a pure standard-library package
@@ -192,7 +200,12 @@ characters and raises `core.errors.HarvestCancelled` when it returns True;
   covered by the strings command.
 - Strings longer than 1 MiB are scanned only up to their first MiB, and a
   selection is scanned only as far as Binary Ninja can read it (the report
-  says when fewer bytes were read than selected).
+  and the log say when fewer bytes were read than selected, and how many
+  strings were cut).
+- A candidate over a length limit (URL part after `://` over 2048
+  characters, registry key or path over 1024 characters, path segment over
+  255 characters or more than 64 segments) is skipped; the report, the export
+  and the log give the number skipped.
 
 ## Prior art
 
@@ -263,7 +276,7 @@ Optional environment variables:
 | Variable | Effect |
 | --- | --- |
 | `BN_PYTHON_PATH` | The `python` directory of a Binary Ninja installation for `tests/test_api_contract.py` (otherwise the usual install locations are tried, and the test is skipped when none is found). |
-| `IOC_HARVESTER_PERF` | `1` tightens the time limit of the pathological-input tests from 30 to 10 seconds, a benchmark for a quiet machine. |
+| `IOC_HARVESTER_PERF` | Any non-empty value also checks a 10-second time limit on each pathological-input test, a benchmark for a quiet machine. By default no test compares elapsed time. |
 
 No third-party code or data is bundled. `ioc_harvester/core/PROVENANCE.md`
 records where the plugin's word lists and constants come from, and

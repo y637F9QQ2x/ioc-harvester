@@ -44,23 +44,43 @@ def string_encoding(string_type: object, raw: bytes) -> str:
     return "latin-1"
 
 
-def blob_from_string_reference(bv: object, ref: object) -> StringBlob | None:
-    """Read the bytes behind a ``StringReference`` and decode them losslessly."""
+def _read_string_reference(bv: object, ref: object) -> tuple[StringBlob | None, bool]:
+    """``(blob, cut)``: ``cut`` is True when fewer bytes than the string's length were scanned."""
     start = int(ref.start)  # type: ignore[attr-defined]
     length = int(ref.length)  # type: ignore[attr-defined]
     if start < 0 or length <= 0:
-        return None
-    raw = bytes(bv.read(start, min(length, MAX_STRING_BYTES)))  # type: ignore[attr-defined]
+        return None, False
+    wanted = min(length, MAX_STRING_BYTES)
+    raw = bytes(bv.read(start, wanted))  # type: ignore[attr-defined]
+    cut = length > MAX_STRING_BYTES or len(raw) < wanted
     if not raw:
-        return None
-    return blob_from_bytes(start, raw, string_encoding(ref.type, raw))  # type: ignore[attr-defined]
+        return None, cut
+    return blob_from_bytes(start, raw, string_encoding(ref.type, raw)), cut  # type: ignore[attr-defined]
 
 
-def string_blobs(bv: object, refs: Iterable[object] | None = None) -> Iterator[StringBlob]:
-    """Yield one :class:`StringBlob` per string Binary Ninja found in the view."""
+def blob_from_string_reference(bv: object, ref: object) -> StringBlob | None:
+    """Read the bytes behind a ``StringReference`` and decode them losslessly.
+
+    At most :data:`MAX_STRING_BYTES` bytes are read; :func:`string_blobs`
+    can report strings that were cut or read short.
+    """
+    return _read_string_reference(bv, ref)[0]
+
+
+def string_blobs(
+    bv: object, refs: Iterable[object] | None = None, *, on_cut: Callable[[], None] | None = None
+) -> Iterator[StringBlob]:
+    """Yield one :class:`StringBlob` per string Binary Ninja found in the view.
+
+    ``on_cut`` is called once for every string that was not scanned in full:
+    longer than :data:`MAX_STRING_BYTES`, or the view returned fewer bytes
+    than the string's length (an empty read skips the string).
+    """
     references = bv.get_strings() if refs is None else refs  # type: ignore[attr-defined]
     for ref in references:
-        blob = blob_from_string_reference(bv, ref)
+        blob, cut = _read_string_reference(bv, ref)
+        if cut and on_cut is not None:
+            on_cut()
         if blob is not None:
             yield blob
 
@@ -93,11 +113,24 @@ def harvest_view(
     should_cancel: Callable[[], bool] | None = None,
     progress: Callable[[int, int], None] | None = None,
 ) -> HarvestResult:
-    """Harvest IOCs from every string in the view; ``progress(done, total)``."""
+    """Harvest IOCs from every string in the view; ``progress(done, total)``.
+
+    The result's ``blobs_cut`` counts the strings read so far that were not
+    scanned in full (see :func:`string_blobs`).
+    """
     refs = list(bv.get_strings())  # type: ignore[attr-defined]
     total = len(refs)
     report = None if progress is None else (lambda done: progress(done, total))
-    return harvest(string_blobs(bv, refs), options, should_cancel=should_cancel, progress=report)
+    cut = [0]
+
+    def count_cut() -> None:
+        cut[0] += 1
+
+    result = harvest(
+        string_blobs(bv, refs, on_cut=count_cut), options, should_cancel=should_cancel, progress=report
+    )
+    result.blobs_cut = cut[0]
+    return result
 
 
 def harvest_range(

@@ -279,3 +279,70 @@ def test_exporters_fuzz():
         assert len(bundle["objects"]) == len({(i.type, i.value) for i in iocs})
         json.dumps(bundle)
         e.to_text_report(iocs).encode("utf-8")
+
+
+# --------------------------------------------------------------------------
+# Incomplete exports carry their notes
+# --------------------------------------------------------------------------
+
+NOTES = ["Result limit reached: at least 3 IOC(s) exist; the list is incomplete."]
+
+
+def test_json_with_notes_is_marked_incomplete():
+    data = json.loads(e.to_json(SAMPLES, notes=NOTES))
+    assert data == {"incomplete": True, "notes": NOTES, "iocs": [ioc.to_dict() for ioc in SAMPLES]}
+    assert json.loads(e.render_export(SAMPLES, "json", notes=NOTES)) == data
+    assert isinstance(json.loads(e.to_json(SAMPLES, notes=[])), list)  # complete: plain array
+
+
+def test_csv_with_notes_ends_with_note_rows():
+    text = e.to_csv(SAMPLES, notes=NOTES + ["=cmd"])
+    rows = list(csv.reader(io.StringIO(text, newline="")))
+    assert rows[0] == list(e.CSV_FIELDS)
+    assert rows[-2] == ["# " + NOTES[0], "", "", "", ""]
+    assert rows[-1] == ["# =cmd", "", "", "", ""]
+    assert len(rows) == 1 + len(SAMPLES) + 2
+    assert e.render_export(SAMPLES, "csv", notes=NOTES) == e.to_csv(SAMPLES, notes=NOTES)
+
+
+def test_stix_with_notes_carries_a_note_object():
+    bundle = e.to_stix21(SAMPLES, now=FIXED_NOW, notes=NOTES)
+    notes = [obj for obj in bundle["objects"] if obj["type"] == "note"]
+    indicators = [obj for obj in bundle["objects"] if obj["type"] == "indicator"]
+    assert len(notes) == 1 and notes[0]["content"] == NOTES[0]
+    assert notes[0]["object_refs"] == [obj["id"] for obj in indicators]
+    assert notes[0]["spec_version"] == "2.1" and notes[0]["id"].startswith("note--")
+    plain = e.to_stix21(SAMPLES, now=FIXED_NOW)
+    assert not [obj for obj in plain["objects"] if obj["type"] != "indicator"]
+    rendered = json.loads(e.render_export(SAMPLES, "stix", now=FIXED_NOW, notes=NOTES))
+    assert [obj["type"] for obj in rendered["objects"]].count("note") == 1
+
+
+def test_stix_note_without_indicators_refers_to_an_identity():
+    bundle = e.to_stix21([], now=FIXED_NOW, notes=["1 string(s) were not scanned in full."])
+    kinds = [obj["type"] for obj in bundle["objects"]]
+    assert kinds == ["identity", "note"]
+    identity, note = bundle["objects"]
+    assert note["object_refs"] == [identity["id"]]
+
+
+@pytest.mark.parametrize("bad", ["one note", [1], 5, b"x"])
+def test_export_notes_are_validated(bad):
+    for func in (e.to_json, e.to_csv, e.to_stix21):
+        with pytest.raises(ParseError):
+            func(SAMPLES, notes=bad)
+
+
+def test_export_notes_surrogates_are_replaced():
+    data = json.loads(e.to_json([], notes=["bad \udcff"]))
+    assert data["notes"] == ["bad \ufffd"]
+
+
+def test_text_report_incomplete_says_at_least():
+    report = e.to_text_report(SAMPLES, incomplete=True)
+    assert f"At least {len(SAMPLES)} IOC(s)" in report
+    assert "At least" not in e.to_text_report(SAMPLES)
+    assert "the scan was incomplete" in e.to_text_report([], incomplete=True)
+    assert e.to_text_report([]).endswith("No IOCs found.\n")
+    with pytest.raises(ParseError):
+        e.to_text_report(SAMPLES, incomplete=1)

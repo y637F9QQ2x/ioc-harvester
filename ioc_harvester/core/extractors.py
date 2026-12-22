@@ -113,6 +113,8 @@ _POLL_INTERVAL = 1 << 18
 
 #: Receives the current scan position; raises :class:`HarvestCancelled` to stop.
 _Tick = Callable[[int], None]
+#: Receives ``(type, confidence)`` of a candidate dropped for exceeding a length cap.
+_Oversize = Callable[[str, float], None]
 
 
 class _Ticker:
@@ -476,7 +478,12 @@ def _normalize_authority(authority: str, tld_set: frozenset[str] | None) -> str 
 
 
 def _urls_impl(
-    s: str, tld_set: frozenset[str] | None, limit: int, accept: _Accept = _keep_all, tick: _Tick | None = None
+    s: str,
+    tld_set: frozenset[str] | None,
+    limit: int,
+    accept: _Accept = _keep_all,
+    tick: _Tick | None = None,
+    oversize: _Oversize | None = None,
 ) -> list[IOC]:
     out: list[IOC] = []
     if not limit or "://" not in s:
@@ -490,6 +497,10 @@ def _urls_impl(
         position = body_start  # keep scanning inside this URL for nested URLs
         body = _URL_BODY_RE.match(s, body_start).group()  # type: ignore[union-attr]
         if len(body) > MAX_URL_BODY:
+            if oversize is not None:
+                cut = _AUTHORITY_END_RE.search(body)
+                if cut and _normalize_authority(body[: cut.start()], tld_set) is not None:
+                    oversize("url", 0.9)  # a real URL, longer than the cap
             continue
         body = _trim_url_tail(body)
         cut = _AUTHORITY_END_RE.search(body)
@@ -717,7 +728,9 @@ _REGISTRY_ROOT_RE = re.compile(
 _REGISTRY_SEGMENT_RE = re.compile(r"\\{1,2}([^\x00-\x1f\x7f\\\"'<>|`]{1,255})", re.ASCII)
 
 
-def _registry_impl(s: str, limit: int, accept: _Accept = _keep_all, tick: _Tick | None = None) -> list[IOC]:
+def _registry_impl(
+    s: str, limit: int, accept: _Accept = _keep_all, tick: _Tick | None = None, oversize: _Oversize | None = None
+) -> list[IOC]:
     out: list[IOC] = []
     if not limit or "\\" not in s:
         return out
@@ -734,6 +747,8 @@ def _registry_impl(s: str, limit: int, accept: _Accept = _keep_all, tick: _Tick 
             continue
         end = segments[-1][1]
         if end - match.start() > MAX_REGISTRY_LENGTH:
+            if oversize is not None:
+                oversize("registry_key", 0.85)
             continue
         root = _REGISTRY_ROOTS[match.group(1).upper()]
         value = root + "".join("\\" + text for _start, _end, text in segments)
@@ -807,6 +822,7 @@ def _windows_paths(
     limit: int,
     accept: _Accept = _keep_all,
     tick: _Tick | None = None,
+    oversize: _Oversize | None = None,
 ) -> list[IOC]:
     out: list[IOC] = []
     position = 0
@@ -820,6 +836,8 @@ def _windows_paths(
             continue
         end = segments[-1][1]
         if end - match.start() > MAX_PATH_LENGTH:
+            if oversize is not None:
+                oversize("file_path", 0.75)
             continue
         if kind == "drive":
             prefix = match.group(1) + ":"
@@ -842,6 +860,7 @@ def _unix_paths(
     limit: int,
     accept: _Accept = _keep_all,
     tick: _Tick | None = None,
+    oversize: _Oversize | None = None,
 ) -> list[IOC]:
     out: list[IOC] = []
     length = len(s)
@@ -851,17 +870,24 @@ def _unix_paths(
             continue  # "C:/x" is a drive path
         if end < length:
             following = s[end]
-            if following in _UNIX_SEGMENT_CHARS:
-                continue  # segment longer than 255 characters
-            if following == "/" and end + 1 < length and s[end + 1] in _UNIX_SEGMENT_CHARS:
-                continue  # more than 64 segments
+            if following in _UNIX_SEGMENT_CHARS or (
+                following == "/" and end + 1 < length and s[end + 1] in _UNIX_SEGMENT_CHARS
+            ):
+                # A segment longer than 255 characters, or more than 64 segments.
+                if oversize is not None:
+                    oversize("file_path", 0.6)
+                continue
         while end > start and s[end - 1] in "./,":
             end -= 1
         raw = s[start:end]
-        if raw.count("/") < min_slashes or "//" in raw or len(raw) > MAX_PATH_LENGTH:
+        if raw.count("/") < min_slashes or "//" in raw:
             continue
         if not any(char.isalpha() for char in raw):
             continue  # "/2023/12/31" is a date, not a path
+        if len(raw) > MAX_PATH_LENGTH:
+            if oversize is not None:
+                oversize("file_path", 0.6)
+            continue
         ioc = IOC("file_path", raw, start, 0.6, raw)
         if accept(ioc):
             out.append(ioc)
@@ -870,21 +896,23 @@ def _unix_paths(
     return out
 
 
-def _file_paths_impl(s: str, limit: int, accept: _Accept = _keep_all, tick: _Tick | None = None) -> list[IOC]:
+def _file_paths_impl(
+    s: str, limit: int, accept: _Accept = _keep_all, tick: _Tick | None = None, oversize: _Oversize | None = None
+) -> list[IOC]:
     if not limit:
         return []
     found: list[IOC] = []
     if "\\" in s or "/" in s:
         if ":" in s:
-            found += _windows_paths(s, _DRIVE_RE, _WIN_SEGMENT_RE, "drive", limit, accept, tick)
+            found += _windows_paths(s, _DRIVE_RE, _WIN_SEGMENT_RE, "drive", limit, accept, tick, oversize)
         if "\\\\" in s:
-            found += _windows_paths(s, _UNC_RE, _UNC_SEGMENT_RE, "unc", limit, accept, tick)
+            found += _windows_paths(s, _UNC_RE, _UNC_SEGMENT_RE, "unc", limit, accept, tick, oversize)
         if "%" in s:
-            found += _windows_paths(s, _ENV_RE, _WIN_SEGMENT_RE, "env", limit, accept, tick)
+            found += _windows_paths(s, _ENV_RE, _WIN_SEGMENT_RE, "env", limit, accept, tick, oversize)
     if "/" in s:
-        found += _unix_paths(s, _UNIX_RE, 2, limit, accept, tick)
+        found += _unix_paths(s, _UNIX_RE, 2, limit, accept, tick, oversize)
         if "~/" in s:
-            found += _unix_paths(s, _HOME_RE, 1, limit, accept, tick)
+            found += _unix_paths(s, _HOME_RE, 1, limit, accept, tick, oversize)
     return sort_iocs(found)[:limit]
 
 
@@ -949,19 +977,19 @@ def extract_btc_addresses(text: str, *, limit: int = MAX_RESULTS) -> list[IOC]:
 # Everything at once
 # --------------------------------------------------------------------------
 
-#: ``(text, tlds, public_only, limit, accept, tick=None) -> results`` for one family of types.
+#: ``(text, tlds, public_only, limit, accept, tick=None, oversize=None) -> results`` for one family of types.
 _Family = Callable[..., list[IOC]]
 
 _FAMILIES: tuple[tuple[frozenset[str], _Family], ...] = (
-    (frozenset({"url"}), lambda s, t, p, n, a, k=None: _urls_impl(s, t, n, a, k)),
-    (frozenset({"domain"}), lambda s, t, p, n, a, k=None: _domains_impl(s, t, n, a, k)),
-    (frozenset({"ipv4"}), lambda s, t, p, n, a, k=None: _ipv4_impl(s, p, n, a, k)),
-    (frozenset({"ipv6"}), lambda s, t, p, n, a, k=None: _ipv6_impl(s, p, n, a, k)),
-    (frozenset({"email"}), lambda s, t, p, n, a, k=None: _emails_impl(s, t, n, a, k)),
-    (frozenset({"btc_address"}), lambda s, t, p, n, a, k=None: _btc_impl(s, n, a, k)),
-    (frozenset({"md5", "sha1", "sha256"}), lambda s, t, p, n, a, k=None: _hashes_impl(s, n, a, k)),
-    (frozenset({"registry_key"}), lambda s, t, p, n, a, k=None: _registry_impl(s, n, a, k)),
-    (frozenset({"file_path"}), lambda s, t, p, n, a, k=None: _file_paths_impl(s, n, a, k)),
+    (frozenset({"url"}), lambda s, t, p, n, a, k=None, o=None: _urls_impl(s, t, n, a, k, o)),
+    (frozenset({"domain"}), lambda s, t, p, n, a, k=None, o=None: _domains_impl(s, t, n, a, k)),
+    (frozenset({"ipv4"}), lambda s, t, p, n, a, k=None, o=None: _ipv4_impl(s, p, n, a, k)),
+    (frozenset({"ipv6"}), lambda s, t, p, n, a, k=None, o=None: _ipv6_impl(s, p, n, a, k)),
+    (frozenset({"email"}), lambda s, t, p, n, a, k=None, o=None: _emails_impl(s, t, n, a, k)),
+    (frozenset({"btc_address"}), lambda s, t, p, n, a, k=None, o=None: _btc_impl(s, n, a, k)),
+    (frozenset({"md5", "sha1", "sha256"}), lambda s, t, p, n, a, k=None, o=None: _hashes_impl(s, n, a, k)),
+    (frozenset({"registry_key"}), lambda s, t, p, n, a, k=None, o=None: _registry_impl(s, n, a, k, o)),
+    (frozenset({"file_path"}), lambda s, t, p, n, a, k=None, o=None: _file_paths_impl(s, n, a, k, o)),
 )
 
 
@@ -975,6 +1003,7 @@ def extract_all(
     limit: int = MAX_RESULTS,
     accept: Callable[[IOC], bool] | None = None,
     should_cancel: Callable[[], bool] | None = None,
+    on_oversize: Callable[[str], None] | None = None,
 ) -> list[IOC]:
     """Run every selected extractor and return the results sorted by offset.
 
@@ -989,6 +1018,15 @@ def extract_all(
     ``should_cancel``, when given, is called about once per 256 Ki characters
     scanned (never for shorter texts); when it returns True the call raises
     :class:`HarvestCancelled`.
+
+    ``on_oversize``, when given, is called with the IOC type of every candidate
+    that is dropped whole because it exceeds a length cap (a URL body over
+    :data:`MAX_URL_BODY` characters, a registry key or Windows path over
+    :data:`MAX_REGISTRY_LENGTH` / :data:`MAX_PATH_LENGTH`, a Unix path over
+    :data:`MAX_PATH_LENGTH` characters, with a segment over 255 characters or
+    with more than :data:`MAX_SEGMENTS` segments), when that candidate's type
+    is selected and its confidence reaches ``min_confidence``. It lets a
+    caller report how many candidates the caps skipped.
     """
     s = _coerce_text(text)
     wanted = normalize_types(types)
@@ -1000,7 +1038,13 @@ def extract_all(
         raise ParseError("accept must be callable or None")
     if should_cancel is not None and not callable(should_cancel):
         raise ParseError("should_cancel must be callable or None")
+    if on_oversize is not None and not callable(on_oversize):
+        raise ParseError("on_oversize must be callable or None")
     tick = None if should_cancel is None else _Ticker(should_cancel)
+
+    def oversize(kind: str, confidence: float) -> None:
+        if on_oversize is not None and kind in wanted and confidence >= threshold:
+            on_oversize(kind)
 
     def keep(ioc: IOC) -> bool:
         # Filtering inside the extractors lets ``limit`` count only kept results.
@@ -1012,5 +1056,5 @@ def extract_all(
         if remaining <= 0:
             break
         if wanted & family_types:
-            results.extend(run(s, tld_set, public, remaining, keep, tick))
+            results.extend(run(s, tld_set, public, remaining, keep, tick, oversize))
     return sort_iocs(results)

@@ -52,6 +52,18 @@ def _check_iocs(iocs: Iterable[IOC]) -> list[IOC]:
     return items
 
 
+def _check_notes(notes: Sequence[str]) -> list[str]:
+    if isinstance(notes, str) or isinstance(notes, (bytes, bytearray)):
+        raise ParseError("notes must be a sequence of str")
+    try:
+        items = list(notes)
+    except TypeError:
+        raise ParseError("notes must be a sequence of str") from None
+    if any(not isinstance(note, str) for note in items):
+        raise ParseError("notes must be a sequence of str")
+    return [_SURROGATES_RE.sub("\ufffd", note) for note in items]
+
+
 def _clean(ioc: IOC) -> IOC:
     """``ioc`` with lone surrogates in ``value`` and ``raw`` replaced by U+FFFD.
 
@@ -81,8 +93,11 @@ def _csv_cell(text: str, excel_safe: bool) -> str:
     return text
 
 
-def to_csv(iocs: Iterable[IOC], *, excel_safe: bool = True) -> str:
+def to_csv(iocs: Iterable[IOC], *, excel_safe: bool = True, notes: Sequence[str] = ()) -> str:
     """RFC 4180 CSV (CRLF line ends) with columns type,value,offset,confidence,raw.
+
+    Each of ``notes`` (for example "the list is incomplete") is written after
+    the IOC rows as one trailer row whose first cell starts with ``# ``.
 
     ``offset`` is written as hex (``0x401000``) and ``confidence`` with two
     decimals. Lone surrogates and control characters other than TAB/CR/LF
@@ -90,6 +105,7 @@ def to_csv(iocs: Iterable[IOC], *, excel_safe: bool = True) -> str:
     ``= + - @`` or TAB/CR gets a leading ``'`` so spreadsheets do not run it.
     """
     items = _check_iocs(iocs)
+    extra = _check_notes(notes)
     if not isinstance(excel_safe, bool):
         raise ParseError("excel_safe must be a bool")
     buffer = io.StringIO()
@@ -105,18 +121,27 @@ def to_csv(iocs: Iterable[IOC], *, excel_safe: bool = True) -> str:
                 _csv_cell(ioc.raw, excel_safe),
             ]
         )
+    for note in extra:
+        writer.writerow([_csv_cell("# " + note, excel_safe), "", "", "", ""])
     return buffer.getvalue()
 
 
-def to_json(iocs: Iterable[IOC], *, indent: int | None = 2) -> str:
+def to_json(iocs: Iterable[IOC], *, indent: int | None = 2, notes: Sequence[str] = ()) -> str:
     """JSON array of ``{type, value, offset, confidence, raw}`` objects (ASCII-only output).
 
+    With ``notes`` (for example "the list is incomplete") the output is an
+    object ``{"incomplete": true, "notes": [...], "iocs": [...]}`` instead, so
+    a consumer cannot mistake a partial list for a complete one.
     Lone surrogates become U+FFFD, so strict JSON parsers accept the output.
     """
     items = [_clean(ioc) for ioc in _check_iocs(iocs)]
+    extra = _check_notes(notes)
     if indent is not None and (isinstance(indent, bool) or not isinstance(indent, int) or not 0 <= indent <= 8):
         raise ParseError("indent must be None or an int between 0 and 8")
-    return json.dumps([ioc.to_dict() for ioc in items], indent=indent, ensure_ascii=True)
+    data: object = [ioc.to_dict() for ioc in items]
+    if extra:
+        data = {"incomplete": True, "notes": extra, "iocs": data}
+    return json.dumps(data, indent=indent, ensure_ascii=True)
 
 
 # --------------------------------------------------------------------------
@@ -182,7 +207,9 @@ def _stix_timestamp(moment: datetime) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
 
 
-def to_stix21(iocs: Iterable[IOC], *, now: datetime | None = None) -> dict[str, object]:
+def to_stix21(
+    iocs: Iterable[IOC], *, now: datetime | None = None, notes: Sequence[str] = ()
+) -> dict[str, object]:
     """A STIX 2.1 bundle with one ``indicator`` per distinct ``(type, value)``.
 
     Indicators carry ``pattern_type: stix``, ``indicator_types: ["unknown"]``
@@ -191,8 +218,15 @@ def to_stix21(iocs: Iterable[IOC], *, now: datetime | None = None) -> dict[str, 
     UTC) fixes ``created``/``modified``/``valid_from``; it defaults to the
     current time. Identifiers are random UUIDv4 values. Lone surrogates in
     values become U+FFFD before indicators are deduplicated.
+
+    With ``notes`` (for example "the list is incomplete") the bundle also
+    carries one STIX ``note`` object whose ``content`` holds them and whose
+    ``object_refs`` lists every indicator (or, when there is none, an
+    ``identity`` object for IOC Harvester, because ``object_refs`` must not be
+    empty).
     """
     items = [_clean(ioc) for ioc in _check_iocs(iocs)]
+    extra = _check_notes(notes)
     if now is None:
         now = datetime.now(timezone.utc)
     elif not isinstance(now, datetime):
@@ -229,6 +263,32 @@ def to_stix21(iocs: Iterable[IOC], *, now: datetime | None = None) -> dict[str, 
                 "labels": [ioc.type],
             }
         )
+    if extra:
+        refs = [str(obj["id"]) for obj in objects]
+        if not refs:
+            identity = {
+                "type": "identity",
+                "spec_version": "2.1",
+                "id": f"identity--{uuid.uuid4()}",
+                "created": timestamp,
+                "modified": timestamp,
+                "name": "IOC Harvester",
+                "identity_class": "system",
+            }
+            objects.append(identity)
+            refs = [str(identity["id"])]
+        objects.append(
+            {
+                "type": "note",
+                "spec_version": "2.1",
+                "id": f"note--{uuid.uuid4()}",
+                "created": timestamp,
+                "modified": timestamp,
+                "abstract": "Incomplete IOC Harvester export",
+                "content": " ".join(extra),
+                "object_refs": refs,
+            }
+        )
     return {"type": "bundle", "id": f"bundle--{uuid.uuid4()}", "objects": objects}
 
 
@@ -247,21 +307,29 @@ def to_text_report(
     title: str = "IOC Harvester report",
     defang_values: bool = True,
     notes: Sequence[str] = (),
+    incomplete: bool = False,
 ) -> str:
-    """Plain-text report grouped by IOC type (offset, confidence, value per line)."""
+    """Plain-text report grouped by IOC type (offset, confidence, value per line).
+
+    ``incomplete`` (the scan stopped at a limit or skipped data) prints the
+    count as "At least N IOC(s)".
+    """
     items = _check_iocs(iocs)
     if not isinstance(title, str) or not isinstance(defang_values, bool):
         raise ParseError("title must be a str and defang_values a bool")
+    if not isinstance(incomplete, bool):
+        raise ParseError("incomplete must be a bool")
     if isinstance(notes, str) or any(not isinstance(note, str) for note in notes):
         raise ParseError("notes must be a sequence of str")
     lines = [_display(title), "=" * len(title)]
     lines.extend(_display(note) for note in notes)
     lines.append("")
     if not items:
-        lines.append("No IOCs found.")
+        lines.append("No IOCs found in the scanned data; the scan was incomplete." if incomplete else "No IOCs found.")
         return "\n".join(lines) + "\n"
     suffix = "; URLs, domains, IPs and e-mail addresses are defanged" if defang_values else ""
-    lines.append(f"{len(items)} IOC(s){suffix}.")
+    count = f"At least {len(items)}" if incomplete else f"{len(items)}"
+    lines.append(f"{count} IOC(s){suffix}.")
     groups: dict[str, list[IOC]] = {}
     for ioc in items:
         groups.setdefault(ioc.type, []).append(ioc)
@@ -291,12 +359,18 @@ EXPORT_FORMATS: Mapping[str, tuple[str, str]] = MappingProxyType(
 )
 
 
-def render_export(iocs: Iterable[IOC], fmt: str, *, now: datetime | None = None) -> str:
-    """Render ``iocs`` in one of :data:`EXPORT_FORMATS` as text ready to write to a file."""
+def render_export(
+    iocs: Iterable[IOC], fmt: str, *, now: datetime | None = None, notes: Sequence[str] = ()
+) -> str:
+    """Render ``iocs`` in one of :data:`EXPORT_FORMATS` as text ready to write to a file.
+
+    ``notes`` (for example "the list is incomplete") are embedded in the
+    export as :func:`to_json`, :func:`to_csv` and :func:`to_stix21` describe.
+    """
     if fmt == "json":
-        return to_json(iocs) + "\n"
+        return to_json(iocs, notes=notes) + "\n"
     if fmt == "csv":
-        return to_csv(iocs)
+        return to_csv(iocs, notes=notes)
     if fmt == "stix":
-        return json.dumps(to_stix21(iocs, now=now), indent=2, ensure_ascii=True) + "\n"
+        return json.dumps(to_stix21(iocs, now=now, notes=notes), indent=2, ensure_ascii=True) + "\n"
     raise ParseError(f"unknown export format {fmt!r}")

@@ -72,12 +72,22 @@ class HarvestOptions:
 
 @dataclass
 class HarvestResult:
-    """IOCs sorted by address, plus how the run ended."""
+    """IOCs sorted by address, plus how the run ended.
+
+    ``oversize_skipped`` counts the candidates the extractors dropped whole
+    because they exceeded a length cap (see :func:`extractors.extract_all`'s
+    ``on_oversize``). ``blobs_cut`` is set by callers that cut or could only
+    partly read their inputs before building the blobs (the Binary Ninja
+    adapter counts strings over its size cap or read short); :func:`harvest`
+    leaves it at 0.
+    """
 
     iocs: list[IOC] = field(default_factory=list)
     blobs_scanned: int = 0
     truncated: bool = False
     cancelled: bool = False
+    oversize_skipped: int = 0
+    blobs_cut: int = 0
 
 
 class _ByteOffsets:
@@ -148,6 +158,7 @@ def harvest(
     ``truncated`` is set when ``options.max_results`` distinct IOCs were found
     and another one turned up, or when one blob alone reached the extractor
     cap (:data:`extractors.MAX_RESULTS`), so the list may be incomplete.
+    ``oversize_skipped`` counts candidates dropped for exceeding a length cap.
     ``should_cancel`` and ``progress`` are polled every ``check_every`` blobs;
     ``should_cancel`` is also polled inside long blobs (about every 256 Ki
     characters), so one large blob can be cancelled too.
@@ -163,6 +174,9 @@ def harvest(
         raise ParseError("blobs must be an iterable of StringBlob") from None
     found: dict[tuple[object, ...], IOC] = {}
     result = HarvestResult()
+
+    def count_oversize(_kind: str) -> None:
+        result.oversize_skipped += 1
     for blob in iterator:
         if should_cancel is not None and result.blobs_scanned % check_every == 0 and should_cancel():
             result.cancelled = True
@@ -180,6 +194,7 @@ def harvest(
                 limit=MAX_RESULTS,
                 accept=_first_sightings() if opts.dedupe else None,
                 should_cancel=should_cancel,
+                on_oversize=count_oversize,
             )
         except HarvestCancelled:
             result.cancelled = True

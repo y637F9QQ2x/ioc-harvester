@@ -394,3 +394,19 @@ def test_harvest_result_defaults():
     result = HarvestResult()
     assert result.iocs == [] and result.blobs_scanned == 0 and not result.truncated and not result.cancelled
     assert set(HarvestOptions().types) == set(IOC_TYPES)
+
+
+def test_harvest_counts_candidates_skipped_by_length_caps():
+    long_url = "http://evil.evilcdn.com/" + "A" * 2100
+    blobs = [StringBlob(0, long_url), StringBlob(0x10000, "8.8.8.8 " + long_url)]
+    result = harvest(blobs)
+    assert result.oversize_skipped == 2
+    assert "url" not in {i.type for i in result.iocs}
+    assert result.blobs_cut == 0  # only callers that cut their inputs set it
+    assert harvest([StringBlob(0, "http://evil.com/x")]).oversize_skipped == 0
+    assert harvest(blobs, HarvestOptions(types=["ipv4"])).oversize_skipped == 0
+
+
+def test_harvest_result_new_fields_default_to_zero():
+    result = HarvestResult()
+    assert result.oversize_skipped == 0 and result.blobs_cut == 0

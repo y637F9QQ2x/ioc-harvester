@@ -717,3 +717,70 @@ def test_ipv6_runs_are_bounded():
     # sees all of it. An address preceded by about 4,050 or more dots in the same run
     # of hex digits, dots and colons is therefore no longer reported.
     assert run(x.extract_ipv6, "." * 5000 + "::1") == []
+
+
+# --------------------------------------------------------------------------
+# Candidates dropped by the length caps are reported, never lost silently
+# --------------------------------------------------------------------------
+
+
+def _oversize(text: str, **kwargs) -> tuple[list, list[str]]:
+    seen: list[str] = []
+    found = x.extract_all(text, on_oversize=seen.append, **kwargs)
+    return found, seen
+
+
+def test_on_oversize_reports_a_url_over_the_body_cap():
+    long_url = "http://evil.evilcdn.com/" + "A" * 2100
+    found, seen = _oversize("beacon " + long_url + " end")
+    assert [ioc for ioc in found if ioc.type == "url"] == []
+    assert seen.count("url") == 1
+    # A URL exactly at the cap is still reported and not counted.
+    at_cap = "http://" + "evil.com/" + "a" * (x.MAX_URL_BODY - len("evil.com/"))
+    found, seen = _oversize(at_cap)
+    assert [ioc.type for ioc in found].count("url") == 1 and "url" not in seen
+
+
+def test_on_oversize_ignores_runs_that_are_not_urls():
+    _found, seen = _oversize("http://" * 400)  # no valid authority: not a URL candidate
+    assert "url" not in seen
+
+
+def test_on_oversize_reports_registry_keys_and_windows_paths():
+    key = "HKLM\\Software\\" + "\\".join(["k" * 200] * 6)
+    _found, seen = _oversize(key)
+    assert seen.count("registry_key") == 1
+    path = "C:\\" + "\\".join(["d" * 200] * 6) + "\\a.exe"
+    found, seen = _oversize(path)
+    assert not [ioc for ioc in found if ioc.type == "file_path"] and seen.count("file_path") == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "/usr/" + "s" * 300,  # a segment over 255 characters
+        "/a" * (x.MAX_SEGMENTS + 5),  # more than 64 segments
+        "/" + "/".join(["p" * 200] * 6),  # longer than MAX_PATH_LENGTH
+    ],
+)
+def test_on_oversize_reports_unix_paths(text):
+    found, seen = _oversize(text)
+    assert not [ioc for ioc in found if ioc.type == "file_path"]
+    assert seen.count("file_path") == 1
+
+
+def test_on_oversize_respects_types_and_min_confidence():
+    long_url = "http://evil.evilcdn.com/" + "A" * 2100
+    assert _oversize(long_url, types=["ipv4"])[1] == []
+    assert _oversize(long_url, min_confidence=0.95)[1] == []
+    assert _oversize(long_url, min_confidence=0.9)[1] == ["url"]
+
+
+def test_on_oversize_is_not_called_for_normal_iocs():
+    _found, seen = _oversize("http://evil.com/x HKLM\\Software\\Run C:\\a\\b.exe /etc/passwd")
+    assert seen == []
+
+
+def test_on_oversize_must_be_callable():
+    with pytest.raises(ParseError):
+        x.extract_all("a", on_oversize=1)

@@ -282,3 +282,31 @@ def test_view_name():
         pass
 
     assert ad.view_name(NoFile()) == "binary"
+
+
+def test_string_blobs_report_cut_and_short_strings(monkeypatch):
+    monkeypatch.setattr(ad, "MAX_STRING_BYTES", 8)
+    data = b"0123456789abcdef" + b"8.8.8.8\x00"
+    refs = [
+        (ST.AsciiString, 0x1000, 16),  # longer than the cap: cut
+        (ST.AsciiString, 0x1010, 7),  # fits: not cut
+        (ST.AsciiString, 0x1014, 20),  # runs past the end of the view: short read
+        (ST.AsciiString, 0x2000, 4),  # unreadable: skipped, but counted
+    ]
+    view = bn.FakeBinaryView(data, start=0x1000, strings=refs)
+    cuts: list[int] = []
+    blobs = list(ad.string_blobs(view, on_cut=lambda: cuts.append(1)))
+    assert [b.text for b in blobs] == ["01234567", "8.8.8.8", "8.8\x00"]
+    assert len(cuts) == 3
+    assert ad.blob_from_string_reference(view, view.get_strings()[0]).text == "01234567"
+
+
+def test_harvest_view_counts_cut_strings(monkeypatch):
+    monkeypatch.setattr(ad, "MAX_STRING_BYTES", 8)
+    data = b"8.8.8.8 1.1.1.1\x00"
+    view = bn.FakeBinaryView(data, start=0x1000, strings=[(ST.AsciiString, 0x1000, 15)])
+    result = ad.harvest_view(view)
+    assert result.blobs_cut == 1
+    assert [i.value for i in result.iocs] == ["8.8.8.8"]  # 1.1.1.1 lies past the cut
+    whole = bn.FakeBinaryView(data, start=0x1000, strings=[(ST.AsciiString, 0x1000, 7)])
+    assert ad.harvest_view(whole).blobs_cut == 0
