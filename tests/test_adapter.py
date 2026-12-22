@@ -56,6 +56,65 @@ def test_string_encoding_mapping():
     assert ad.string_encoding(99, b"abc") == "latin-1"
 
 
+CJK = "\u4e2d\u6587\u5b57"  # UTF-16 units without any zero byte: the bytes do not decide the order
+EMOJI = "\U0001f600"  # one UTF-32 unit with a zero byte at both ends
+
+
+def test_string_encoding_tie_uses_the_view_byte_order():
+    tie16 = CJK.encode("utf-16-be")
+    tie32 = EMOJI.encode("utf-32-be")
+    assert ad.string_encoding(ST.Utf16String, tie16) == "utf-16-le"
+    assert ad.string_encoding(ST.Utf16String, tie16, big_endian=True) == "utf-16-be"
+    assert ad.string_encoding(ST.Utf32String, tie32) == "utf-32-le"
+    assert ad.string_encoding(ST.Utf32String, tie32, big_endian=True) == "utf-32-be"
+    # Bytes that decide the order still win over the view's byte order.
+    assert ad.string_encoding(ST.Utf16String, "ab".encode("utf-16-le"), big_endian=True) == "utf-16-le"
+    assert ad.string_encoding(ST.Utf32String, "ab".encode("utf-32-le"), big_endian=True) == "utf-32-le"
+    assert ad.string_encoding(ST.Utf8String, b"abc", big_endian=True) == "utf-8"
+    assert ad.string_encoding(ST.AsciiString, b"abc", big_endian=True) == "latin-1"
+
+
+@pytest.mark.parametrize(
+    ("endianness", "encoding16", "encoding32"),
+    [(bn.Endianness.BigEndian, "utf-16-be", "utf-32-be"), (bn.Endianness.LittleEndian, "utf-16-le", "utf-32-le")],
+)
+def test_string_blobs_follow_the_view_byte_order_on_a_tie(endianness, encoding16, encoding32):
+    text16 = CJK.encode(encoding16)
+    text32 = EMOJI.encode(encoding32)
+    data = layout((0x10, text16), (0x40, text32))
+    strings = [(ST.Utf16String, BASE + 0x10, len(text16)), (ST.Utf32String, BASE + 0x40, len(text32))]
+    view = bn.FakeBinaryView(data, start=BASE, strings=strings, endianness=endianness)
+    blobs = list(ad.string_blobs(view))
+    assert [(b.encoding, b.text) for b in blobs] == [(encoding16, CJK), (encoding32, EMOJI)]
+    single = ad.blob_from_string_reference(view, view.get_strings()[0])
+    assert single is not None and (single.encoding, single.text) == (encoding16, CJK)
+
+
+def test_view_byte_order_failure_means_little_endian():
+    class BrokenView(bn.FakeBinaryView):
+        @property
+        def endianness(self):
+            raise RuntimeError("host failure")
+
+        @endianness.setter
+        def endianness(self, _value):
+            pass
+
+    text16 = CJK.encode("utf-16-le")
+    view = BrokenView(layout((0x10, text16)), start=BASE, strings=[(ST.Utf16String, BASE + 0x10, len(text16))])
+    assert [(b.encoding, b.text) for b in ad.string_blobs(view)] == [("utf-16-le", CJK)]
+    # A view object without the attribute at all.
+    assert ad._is_big_endian(object()) is False
+
+
+def test_non_public_filter_does_not_filter_url_hosts():
+    # Documented in README Limitations: includeNonPublicIPs filters ipv4/ipv6 IOCs only.
+    view = bn.FakeBinaryView(b"\x00GET http://127.0.0.1:8080/x\x00", start=0x1000)
+    found = {(i.type, i.value) for i in ad.harvest_view(view, HarvestOptions(public_only=True)).iocs}
+    assert ("url", "http://127.0.0.1:8080/x") in found
+    assert not any(kind in ("ipv4", "ipv6") for kind, _value in found)
+
+
 def test_string_blobs_convert_every_reference(view):
     blobs = list(ad.string_blobs(view))
     assert [(b.address, b.encoding) for b in blobs] == [

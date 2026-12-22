@@ -32,20 +32,37 @@ MAX_STRING_BYTES = 1 << 20
 MAX_RANGE_BYTES = 16 << 20
 
 
-def string_encoding(string_type: object, raw: bytes) -> str:
-    """Map a Binary Ninja ``StringType`` (plus the raw bytes, for byte order) to a core encoding."""
+def string_encoding(string_type: object, raw: bytes, *, big_endian: bool = False) -> str:
+    """Map a Binary Ninja ``StringType`` (plus the raw bytes, for byte order) to a core encoding.
+
+    The byte order of UTF-16 and UTF-32 strings is guessed from the bytes;
+    when they do not decide it (for example no zero bytes at all), the view's
+    byte order is used: ``big_endian=True`` for a big-endian view.
+    """
     kinds = bn.StringType
     if string_type == kinds.Utf16String:
-        return guess_utf16_encoding(raw)
+        return guess_utf16_encoding(raw, "utf-16-be" if big_endian else "utf-16-le")
     if string_type == kinds.Utf32String:
-        return guess_utf32_encoding(raw)
+        return guess_utf32_encoding(raw, "utf-32-be" if big_endian else "utf-32-le")
     if string_type == kinds.Utf8String:
         return "utf-8"
     return "latin-1"
 
 
-def _read_string_reference(bv: object, ref: object) -> tuple[StringBlob | None, bool]:
+def _is_big_endian(bv: object) -> bool:
+    """True when the view reports big-endian byte order; any failure means little-endian."""
+    try:
+        return bool(bv.endianness == bn.Endianness.BigEndian)  # type: ignore[attr-defined]
+    except Exception:  # a view without endianness, or a host failure
+        return False
+
+
+def _read_string_reference(
+    bv: object, ref: object, big_endian: bool | None = None
+) -> tuple[StringBlob | None, bool]:
     """``(blob, cut)``: ``cut`` is True when fewer bytes than the string's length were scanned."""
+    if big_endian is None:
+        big_endian = _is_big_endian(bv)
     start = int(ref.start)  # type: ignore[attr-defined]
     length = int(ref.length)  # type: ignore[attr-defined]
     if start < 0 or length <= 0:
@@ -55,7 +72,8 @@ def _read_string_reference(bv: object, ref: object) -> tuple[StringBlob | None, 
     cut = length > MAX_STRING_BYTES or len(raw) < wanted
     if not raw:
         return None, cut
-    return blob_from_bytes(start, raw, string_encoding(ref.type, raw)), cut  # type: ignore[attr-defined]
+    encoding = string_encoding(ref.type, raw, big_endian=big_endian)  # type: ignore[attr-defined]
+    return blob_from_bytes(start, raw, encoding), cut
 
 
 def blob_from_string_reference(bv: object, ref: object) -> StringBlob | None:
@@ -77,8 +95,9 @@ def string_blobs(
     than the string's length (an empty read skips the string).
     """
     references = bv.get_strings() if refs is None else refs  # type: ignore[attr-defined]
+    big_endian = _is_big_endian(bv)
     for ref in references:
-        blob, cut = _read_string_reference(bv, ref)
+        blob, cut = _read_string_reference(bv, ref, big_endian)
         if cut and on_cut is not None:
             on_cut()
         if blob is not None:

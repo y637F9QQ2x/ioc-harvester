@@ -189,6 +189,23 @@ def _search(
 # --------------------------------------------------------------------------
 
 _IPV4_RE = re.compile(r"(?<![0-9]\.)\b([0-9]{1,3}(?:\.[0-9]{1,3}){3})\b(?!\.[0-9])", re.ASCII)
+#: A version key directly before a dotted quad: ``version="6.0.0.0"`` in an
+#: assembly manifest, ``Version=4.0.0.0`` in a .NET assembly reference,
+#: ``FileVersion: 1.2.3.4``. Matched against the few characters before the quad.
+_IPV4_VERSION_KEY_RE = re.compile(r"version[ \t]*[=:]?[ \t]*[\"']?[ \t]*\Z", re.ASCII | re.IGNORECASE)
+#: How many characters before a dotted quad are checked for a version key
+#: (``version`` plus separators and a quote, with some room for blanks).
+_IPV4_VERSION_LOOKBACK = 16
+#: Confidence of a dotted quad that directly follows a version key: below the
+#: default minimum of 0.4, but still reported at a lower minimum.
+_IPV4_VERSION_CONFIDENCE = 0.3
+
+
+def _after_version_key(s: str, start: int) -> bool:
+    """True when ``s[start:]`` directly follows a version key such as ``Version=``."""
+    if not start:
+        return False
+    return _IPV4_VERSION_KEY_RE.search(s, max(0, start - _IPV4_VERSION_LOOKBACK), start) is not None
 
 
 def _ipv4_impl(
@@ -208,7 +225,9 @@ def _ipv4_impl(
         public = _v.ipv4_category(value) is None
         if public_only and not public:
             continue
-        if not public or value & 0xFF == 0:
+        if _after_version_key(s, match.start(1)):
+            confidence = _IPV4_VERSION_CONFIDENCE  # a version number, not an address
+        elif not public or value & 0xFF == 0:
             confidence = 0.5  # non-routable, or a network/version-like x.y.z.0
         else:
             confidence = 0.8
@@ -226,6 +245,8 @@ def extract_ipv4(text: str, *, public_only: bool = False, limit: int = MAX_RESUL
     Addresses inside longer dotted-number runs (versions, OIDs), in ``0.0.0.0/8``
     and ``255.255.255.255`` are skipped. ``public_only=True`` also drops
     private, loopback, link-local, documentation, multicast and reserved ranges.
+    A quad directly after a version key (``version="6.0.0.0"``,
+    ``Version=4.0.0.0``) is reported with confidence 0.3.
     """
     return _ipv4_impl(_coerce_text(text), _check_flag("public_only", public_only), _check_limit(limit))
 

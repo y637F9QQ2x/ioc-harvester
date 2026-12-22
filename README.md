@@ -38,7 +38,7 @@ UTF-8 and UTF-16/UTF-32 strings.
 | --- | --- |
 | `url` | `http://` and `https://` only. The host must be a domain whose top-level domain passes the rules below, a valid IPv4 address or a bracketed IPv6 address; the port must be 0-65535. Scheme and host are lowercased, the path keeps its case. Trailing sentence punctuation and unbalanced closing brackets are trimmed. A URL nested inside another URL is reported separately. The part after `://` is limited to 2048 characters. |
 | `domain` | RFC 1123 host names whose top-level domain passes the rules below. Values are lowercased. Names that are path components (`C:\temp\x.zip`, `/var/www/x.zip`) are skipped. Internationalized names are matched only in punycode (`xn--`) form. |
-| `ipv4` | Dotted quads; every octet must be 0-255 without leading zeros. Addresses inside longer dotted-number runs (version strings, OIDs such as `1.3.6.1.4.1`), `0.0.0.0/8` and `255.255.255.255` are skipped. |
+| `ipv4` | Dotted quads; every octet must be 0-255 without leading zeros. Addresses inside longer dotted-number runs (version strings, OIDs such as `1.3.6.1.4.1`), `0.0.0.0/8` and `255.255.255.255` are skipped. A quad directly after a version key (`version="6.0.0.0"` in an assembly manifest, `Version=4.0.0.0` in a .NET assembly reference, `FileVersion: 1.2.3.4`) is kept at a lower confidence. |
 | `ipv6` | Full and compressed forms, including a dotted IPv4 tail. Values are normalized to RFC 5952 text form. Identifiers such as `std::string` or `Foo::Bar` and the unspecified address `::` are skipped. |
 | `email` | `local@domain` where the domain's top-level domain passes the rules below; the domain is lowercased. |
 | `md5`, `sha1`, `sha256` | Standalone hex strings of exactly 32, 40 or 64 digits, any case (lowercased in the output). Placeholder-like values (no digits, no letters, or fewer than 5 distinct symbols, e.g. `000...0` or `deadbeef...`) are skipped. |
@@ -84,7 +84,7 @@ per rule, not a probability:
 | `btc_address` | 0.95 |
 | `url` | 0.90 |
 | `email`, `registry_key` | 0.85 |
-| `ipv4` | 0.80 public; 0.50 for non-public addresses and public addresses ending in `.0` |
+| `ipv4` | 0.80 public; 0.50 for non-public addresses and public addresses ending in `.0`; 0.30 directly after a version key (`version="`, `Version=`, `FileVersion:`) |
 | `file_path` | 0.75 Windows drive/UNC/environment paths; 0.60 Unix and home paths |
 | `sha256` / `sha1` / `md5` | 0.70 / 0.65 / 0.60 |
 | `ipv6` | 0.70 public; 0.50 non-public |
@@ -196,6 +196,10 @@ characters and raises `core.errors.HarvestCancelled` when it returns True;
   `HKEY_LOCAL_MACHINE\Software\Vendor`.
 - Only `http`/`https` URLs are recognized. Internationalized domain names are
   recognized only in punycode form.
+- The `includeNonPublicIPs` setting filters only the `ipv4` and `ipv6` IOCs.
+  URLs are not filtered by their host: with the setting off,
+  `http://127.0.0.1:8080/x` is still reported as a `url` (its bare address is
+  not reported as an `ipv4`).
 - The selection scan reads ASCII and UTF-16LE; strings in other encodings are
   covered by the strings command.
 - Strings longer than 1 MiB are scanned only up to their first MiB, and a
@@ -261,7 +265,7 @@ them, and checks the signatures, enum values and re-exports the plugin relies
 on. It has been run against Binary Ninja 6.0.10905; without an installation
 it is skipped.
 
-The commands CI runs (on Linux, macOS and Windows with Python 3.10 to 3.13):
+The commands CI runs (on Linux and Windows with Python 3.10 to 3.13):
 
 ```
 python -m pip install pytest "coverage[toml]"

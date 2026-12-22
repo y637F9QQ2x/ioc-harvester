@@ -62,6 +62,48 @@ def test_ipv4_private_filtering_and_confidence():
     assert values(x.extract_ipv4, text, public_only=True) == ["8.8.8.8", "4.0.0.0"]
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        '<assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" />',
+        "System, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089",
+        "manifestVersion='1.0.0.0'",
+        "FileVersion: 1.2.3.4",
+        "ProductVersion 8.8.8.8",
+        "VERSION = \"45.33.32.156\"",
+        "version\t=\t' 1.1.1.1",
+    ],
+)
+def test_ipv4_after_version_key_is_low_confidence(text):
+    found = run(x.extract_ipv4, text)
+    assert len(found) == 1
+    assert found[0].type == "ipv4" and found[0].confidence == 0.3
+
+
+def test_ipv4_version_key_must_directly_precede_the_quad():
+    # Text between the key and the quad, or a key after it, keeps the address score.
+    text = "version 2 at 8.8.8.8; 45.33.32.156 version=; Version=x 1.1.1.1"
+    assert {i.value: i.confidence for i in run(x.extract_ipv4, text)} == {
+        "8.8.8.8": 0.8, "45.33.32.156": 0.8, "1.1.1.1": 0.8,
+    }
+    # A quad at the very start, and a key farther back than the lookback, are unaffected.
+    assert run(x.extract_ipv4, "8.8.8.8")[0].confidence == 0.8
+    assert run(x.extract_ipv4, "version" + " " * 20 + "8.8.8.8")[0].confidence == 0.8
+    # public_only still decides first; a public version quad stays visible at 0.3.
+    assert run(x.extract_ipv4, 'version="10.0.0.1"', public_only=True) == []
+    assert [i.confidence for i in run(x.extract_ipv4, 'version="6.0.0.0"', public_only=True)] == [0.3]
+
+
+def test_ipv4_version_quad_hidden_at_setting_default_but_kept_below_it():
+    from ioc_harvester.core.harvest import HarvestOptions, StringBlob, harvest
+
+    blob = StringBlob(0, 'version="6.0.0.0" and 6.0.0.1')
+    shown = {(i.value, i.confidence) for i in harvest([blob], HarvestOptions(min_confidence=0.4)).iocs if i.type == "ipv4"}
+    assert shown == {("6.0.0.1", 0.8)}
+    low = harvest([blob], HarvestOptions(min_confidence=0.2)).iocs
+    assert ("6.0.0.0", 0.3) in {(i.value, i.confidence) for i in low if i.type == "ipv4"}
+
+
 def test_ipv4_bytes_input_uses_byte_offsets():
     data = b"\x00\xff\xfe8.8.4.4\x00"
     found = run(x.extract_ipv4, data.decode("latin-1"))
