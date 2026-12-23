@@ -52,6 +52,10 @@ MAX_DECODE_BYTES = 64 * 1024 * 1024
 
 _ASCII_PROJECTION = bytes(b if b < 0x80 else 0 for b in range(256))
 _ZERO_TO_FF = bytes(0xFF if b == 0 else 0 for b in range(256))
+#: Per-byte flags for :func:`guess_utf16_encoding`: 1 for a zero byte, and 1
+#: for a printable ASCII byte (tab to tilde).
+_ZERO_FLAG = bytes(1 if b == 0 else 0 for b in range(256))
+_TEXT_FLAG = bytes(1 if 0x09 <= b <= 0x7E else 0 for b in range(256))
 _NON_ASCII_RE = re.compile("[^\x00-\x7f]")
 _SURROGATE_RE = re.compile("[\ud800-\udfff]")
 _UINT32_CODE = "I" if array("I").itemsize == 4 else "L"
@@ -161,15 +165,31 @@ def char_to_byte_offset(text: str, index: int, encoding: str) -> int:
 
 
 def guess_utf16_encoding(data: bytes, default: str = "utf-16-le") -> str:
-    """Pick UTF-16 byte order from where the zero bytes of ASCII text fall."""
+    """Pick UTF-16 byte order from where the zero bytes of ASCII text fall.
+
+    Only a unit that reads as printable ASCII (0x09-0x7E) in one byte order
+    counts as evidence for that order: a zero byte alone is not, since CJK
+    units such as U+4E00 carry one too. The evidence decides only when one
+    order wins and covers at least half of the non-zero units; otherwise the
+    caller's ``default`` (normally the view's byte order) is kept.
+    """
     raw = _as_bytes(data)
     if default not in ("utf-16-le", "utf-16-be"):
         raise ParseError("default must be a UTF-16 encoding name")
-    zeros_even = raw[0::2].count(0)
-    zeros_odd = raw[1::2].count(0)
-    if zeros_even > zeros_odd:
+    count = len(raw) // 2
+    first = raw[0 : 2 * count : 2]
+    second = raw[1 : 2 * count : 2]
+    # One flag byte per unit, combined as big integers: no per-byte Python loop.
+    first_zero = int.from_bytes(first.translate(_ZERO_FLAG), "big")
+    second_zero = int.from_bytes(second.translate(_ZERO_FLAG), "big")
+    first_text = int.from_bytes(first.translate(_TEXT_FLAG), "big")
+    second_text = int.from_bytes(second.translate(_TEXT_FLAG), "big")
+    units = count - bin(first_zero & second_zero).count("1")
+    votes_be = bin(first_zero & second_text).count("1")
+    votes_le = bin(second_zero & first_text).count("1")
+    if votes_be > votes_le and 2 * votes_be >= units:
         return "utf-16-be"
-    if zeros_odd > zeros_even:
+    if votes_le > votes_be and 2 * votes_le >= units:
         return "utf-16-le"
     return default
 

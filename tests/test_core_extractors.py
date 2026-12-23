@@ -94,6 +94,46 @@ def test_ipv4_version_key_must_directly_precede_the_quad():
     assert [i.confidence for i in run(x.extract_ipv4, 'version="6.0.0.0"', public_only=True)] == [0.3]
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "conversion 8.8.8.8",
+        "diversion: 8.8.8.8",
+        "subversion=8.8.8.8",
+        "inversion = '8.8.8.8",
+        "ip version 8.8.8.8",
+        "Version 8.8.8.8",
+        "</version>8.8.8.8",
+        "reconfileversion: 8.8.8.8",
+    ],
+)
+def test_ipv4_after_a_word_ending_in_version_keeps_the_address_score(text):
+    found = run(x.extract_ipv4, text)
+    assert [(i.value, i.confidence) for i in found] == [("8.8.8.8", 0.8)]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"version": "1.2.3.4"}',
+        "{'Version':'1.2.3.4'}",
+        "<version>1.2.3.4</version>",
+        '[assembly: AssemblyVersion("1.2.3.4")]',
+        '[assembly: AssemblyFileVersion("1.2.3.4")]',
+        "version(1.2.3.4)",
+        "AssemblyFileVersion   1.2.3.4",
+    ],
+)
+def test_ipv4_after_json_xml_and_attribute_version_keys_is_low_confidence(text):
+    found = run(x.extract_ipv4, text)
+    assert [(i.value, i.confidence) for i in found] == [("1.2.3.4", 0.3)]
+
+
+def test_ipv4_version_key_beyond_the_lookback_is_ignored():
+    assert run(x.extract_ipv4, "version=" + " " * 40 + "8.8.8.8")[0].confidence == 0.8
+    assert run(x.extract_ipv4, "version=" + " " * 4 + "8.8.8.8")[0].confidence == 0.3
+
+
 def test_ipv4_version_quad_hidden_at_setting_default_but_kept_below_it():
     from ioc_harvester.core.harvest import HarvestOptions, StringBlob, harvest
 

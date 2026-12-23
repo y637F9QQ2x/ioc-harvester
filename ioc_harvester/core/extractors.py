@@ -191,11 +191,22 @@ def _search(
 _IPV4_RE = re.compile(r"(?<![0-9]\.)\b([0-9]{1,3}(?:\.[0-9]{1,3}){3})\b(?!\.[0-9])", re.ASCII)
 #: A version key directly before a dotted quad: ``version="6.0.0.0"`` in an
 #: assembly manifest, ``Version=4.0.0.0`` in a .NET assembly reference,
-#: ``FileVersion: 1.2.3.4``. Matched against the few characters before the quad.
-_IPV4_VERSION_KEY_RE = re.compile(r"version[ \t]*[=:]?[ \t]*[\"']?[ \t]*\Z", re.ASCII | re.IGNORECASE)
+#: ``FileVersion: 1.2.3.4``, JSON ``"version": "1.2.3.4"``, XML
+#: ``<version>1.2.3.4``, ``AssemblyVersion("1.2.3.4")``. Matched against the
+#: few characters before the quad. The key must be a whole word (not the end
+#: of ``conversion`` or ``subversion``); a bare ``version`` also needs one of
+#: ``= : ( >`` after it (so ``ip version 8.8.8.8`` is not a key), while a
+#: compound key such as ``ProductVersion`` may be followed by blanks only.
+_IPV4_VERSION_KEY_RE = re.compile(
+    r"(?<![A-Za-z/])(?:"
+    r"(?:assembly(?:file)?|file|product|manifest)version[\"']?[ \t]*[=:(>]?"
+    r"|version[\"']?[ \t]*[=:(>]"
+    r")[ \t]*[\"']?[ \t]*\Z",
+    re.ASCII | re.IGNORECASE,
+)
 #: How many characters before a dotted quad are checked for a version key
-#: (``version`` plus separators and a quote, with some room for blanks).
-_IPV4_VERSION_LOOKBACK = 16
+#: (``AssemblyFileVersion("`` plus some room for blanks).
+_IPV4_VERSION_LOOKBACK = 32
 #: Confidence of a dotted quad that directly follows a version key: below the
 #: default minimum of 0.4, but still reported at a lower minimum.
 _IPV4_VERSION_CONFIDENCE = 0.3

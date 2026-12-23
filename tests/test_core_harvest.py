@@ -115,6 +115,30 @@ def test_byte_order_guessing():
         dec.guess_utf32_encoding(b"", default="utf-16-le")
 
 
+CJK_WITH_XX00 = "\u4e00\u4e8c\u4e09\u56db"  # U+4E00 has a zero low byte
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+def test_utf16_zero_byte_of_a_cjk_unit_does_not_override_the_default(encoding):
+    raw = CJK_WITH_XX00.encode(encoding)
+    assert dec.guess_utf16_encoding(raw, default=encoding) == encoding
+    assert dec.decode_bytes(raw, dec.guess_utf16_encoding(raw, default=encoding)) == CJK_WITH_XX00
+
+
+def test_utf16_ascii_evidence_needs_a_clear_margin():
+    # Mostly ASCII text decides the order whatever the default.
+    mixed = "\u4e00 8.8.8.8"
+    for encoding, other in (("utf-16-le", "utf-16-be"), ("utf-16-be", "utf-16-le")):
+        assert dec.guess_utf16_encoding(mixed.encode(encoding), default=other) == encoding
+    # Zero units are not counted; a trailing odd byte is ignored.
+    assert dec.guess_utf16_encoding("ab".encode("utf-16-be") + b"\x00\x00\x00", default="utf-16-le") == "utf-16-be"
+    # Non-printable bytes next to a zero are not ASCII evidence.
+    assert dec.guess_utf16_encoding(b"\x01\x00\x02\x00", default="utf-16-be") == "utf-16-be"
+    # One ASCII-looking unit among several non-ASCII units is not enough.
+    assert dec.guess_utf16_encoding(b"A\x00\x11\x22\x33\x44\x55\x66", default="utf-16-be") == "utf-16-be"
+    assert dec.guess_utf16_encoding(b"A\x00B\x00\x33\x44", default="utf-16-be") == "utf-16-le"
+
+
 def test_join_surrogates():
     assert dec.join_surrogates("a\ud83d\ude00b") == "a\U0001f600b"
     assert dec.join_surrogates("lone\ud800") == "lone\ud800"

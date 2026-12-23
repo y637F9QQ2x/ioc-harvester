@@ -90,6 +90,20 @@ def test_string_blobs_follow_the_view_byte_order_on_a_tie(endianness, encoding16
     assert single is not None and (single.encoding, single.text) == (encoding16, CJK)
 
 
+@pytest.mark.parametrize(
+    ("endianness", "encoding16"),
+    [(bn.Endianness.BigEndian, "utf-16-be"), (bn.Endianness.LittleEndian, "utf-16-le")],
+)
+def test_string_blobs_cjk_unit_with_a_zero_byte_follows_the_view_byte_order(endianness, encoding16):
+    text = "\u4e00\u4e8c\u4e09\u56db"  # U+4E00 has a zero byte, but it is not ASCII evidence
+    text16 = text.encode(encoding16)
+    data = layout((0x10, text16))
+    view = bn.FakeBinaryView(data, start=BASE, strings=[(ST.Utf16String, BASE + 0x10, len(text16))], endianness=endianness)
+    assert [(b.encoding, b.text) for b in ad.string_blobs(view)] == [(encoding16, text)]
+    single = ad.blob_from_string_reference(view, view.get_strings()[0])
+    assert single is not None and (single.encoding, single.text) == (encoding16, text)
+
+
 def test_view_byte_order_failure_means_little_endian():
     class BrokenView(bn.FakeBinaryView):
         @property
