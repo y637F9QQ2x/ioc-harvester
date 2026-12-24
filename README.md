@@ -1,7 +1,7 @@
 # IOC Harvester
 
-A Binary Ninja plugin that extracts indicators of compromise (IOCs) from the
-strings of a binary, validates them, and exports them as JSON, CSV or a
+IOC Harvester extracts indicators of compromise (IOCs) from the strings of a
+binary in Binary Ninja, validates them, and exports them as JSON, CSV or a
 STIX 2.1 bundle.
 
 Everything runs locally. The plugin makes no network connections and collects
@@ -9,14 +9,14 @@ no telemetry.
 
 ## Installation
 
-Clone or copy this folder into the Binary Ninja user plugins folder and
-restart Binary Ninja, or install it from the Extension Manager
-(Plugins > Manage Extensions) once it is listed there. The plugin needs
-Python 3.10 or newer and has no third-party dependencies.
+Install it from the Extension Manager (Plugins > Manage Extensions), or clone
+this repository into the Binary Ninja user plugins folder and restart Binary
+Ninja. The plugin needs Python 3.10 or newer and has no third-party
+dependencies.
 
 ## Usage
 
-All commands live under the **Plugins > IOC Harvester** menu.
+All commands are in the **Plugins > IOC Harvester** menu.
 
 | Command | Context | What it does |
 | --- | --- | --- |
@@ -71,8 +71,8 @@ A domain whose top-level domain has two letters (the country-code form),
 starts with `xn--`, is `onion` or is one of a short list of widely used
 generic top-level domains (`com`, `net`, `org`, `edu`, `gov`, `mil`, `int`,
 `arpa`, `info`, `biz`, `xyz`, `top`, `online`, `site` and a few more) gets the
-normal domain confidence. Any other top-level domain gets 0.35, below the
-default minimum, because code such as `runtime.mallocgc` has the same shape.
+normal domain confidence. Any other top-level domain gets a lower confidence
+(see "Confidence"), because code such as `runtime.mallocgc` has the same shape.
 
 ### Confidence
 
@@ -120,24 +120,8 @@ under the old names keep applying after an upgrade.
 
 ## Export formats
 
-- **JSON**: an array of `{"type", "value", "offset", "confidence", "raw"}`
-  objects; `offset` is an integer address. The output is ASCII-only, and lone
-  surrogates are replaced with U+FFFD so strict JSON parsers accept it.
-- **CSV**: header `type,value,offset,confidence,raw`; `offset` is hex
-  (`0x401000`), confidence has two decimals. Cells that start with `=`, `+`,
-  `-`, `@`, TAB or CR are prefixed with `'` so spreadsheets do not evaluate
-  them; lone surrogates and control characters other than TAB/CR/LF are
-  replaced with U+FFFD.
-- **STIX 2.1**: a `bundle` of `indicator` objects with `pattern_type: stix`,
-  `indicator_types: ["unknown"]` (extraction says nothing about intent), an
-  integer `confidence` (0-100) and the first address in `description`. Patterns
-  use `ipv4-addr`, `ipv6-addr`, `domain-name`, `url`, `email-addr`,
-  `file:hashes.'MD5'|'SHA-1'|'SHA-256'`, `windows-registry-key:key` and
-  `file:name` / `file:parent_directory_ref.path`. Bitcoin addresses use
-  `cryptocurrency-wallet:value`, which is not a STIX 2.1 core object type.
-
 Lone surrogates (undecodable UTF-8 bytes or broken UTF-16 in a string) become
-U+FFFD in every format.
+U+FFFD in every format, so strict JSON parsers accept the JSON output.
 
 When the export may be incomplete (the result limit was reached, a string was
 not scanned in full, or candidates over the length limits were skipped), the
@@ -146,6 +130,28 @@ file says so: the JSON output becomes an object `{"incomplete": true,
 whose first cell starts with `# `, and the STIX bundle carries a `note`
 object whose `content` holds the notes. The same notes are logged as
 warnings and shown in the report, where the count reads "At least N IOC(s)".
+
+### JSON
+
+An array of `{"type", "value", "offset", "confidence", "raw"}` objects, where
+`offset` is an integer address. The output is ASCII-only.
+
+### CSV
+
+The header is `type,value,offset,confidence,raw`. `offset` is hex
+(`0x401000`) and confidence has two decimals. Cells that start with `=`, `+`,
+`-`, `@`, TAB or CR are prefixed with `'` so spreadsheets do not evaluate
+them. Control characters other than TAB/CR/LF are replaced with U+FFFD.
+
+### STIX 2.1
+
+A `bundle` of `indicator` objects with `pattern_type: stix`,
+`indicator_types: ["unknown"]` (extraction says nothing about intent), an
+integer `confidence` (0-100) and the first address in `description`. Patterns
+use `ipv4-addr`, `ipv6-addr`, `domain-name`, `url`, `email-addr`,
+`file:hashes.'MD5'|'SHA-1'|'SHA-256'`, `windows-registry-key:key` and
+`file:name` / `file:parent_directory_ref.path`. Bitcoin addresses use
+`cryptocurrency-wallet:value`, which is not a STIX 2.1 core object type.
 
 ## Python API
 
@@ -182,21 +188,21 @@ characters and raises `core.errors.HarvestCancelled` when it returns True;
 
 ## Limitations
 
-- Extraction is pattern based. Expect false positives, especially for domains
-  in code-heavy binaries; the confidence score and the minimum-confidence
-  setting are the intended filter.
+- IOCs are found by pattern matching, so false positives occur, especially
+  for domains in code-heavy binaries; the confidence score and the
+  minimum-confidence setting are the intended filter.
 - No list of delegated top-level domains is bundled (see "Top-level
   domains"). A real but less common top-level domain therefore looks the same
-  as a code identifier: such domains are reported with confidence 0.35 and
-  are hidden at the default minimum of 0.4. URL hosts and e-mail domains are
-  accepted on their syntax alone, so a made-up top-level domain after
-  `http://` or `@` is reported.
-- The last component of a registry key or file path ends at its first
-  whitespace, so `HKLM\Software\Vendor (x64)` is reported as
+  as a code identifier, and such domains are hidden at the default minimum
+  confidence of 0.4. URL hosts and e-mail domains are accepted on their
+  syntax alone, so a made-up top-level domain after `http://` or `@` is
+  reported.
+- A key or path whose last component contains a space is cut there:
+  `HKLM\Software\Vendor (x64)` is reported as
   `HKEY_LOCAL_MACHINE\Software\Vendor`.
 - Only `http`/`https` URLs are recognized. Internationalized domain names are
   recognized only in punycode form.
-- The `includeNonPublicIPs` setting filters only the `ipv4` and `ipv6` IOCs.
+- The `ioc_harvester.includeNonPublicIPs` setting filters only the `ipv4` and `ipv6` IOCs.
   URLs are not filtered by their host: with the setting off,
   `http://127.0.0.1:8080/x` is still reported as a `url` (its bare address is
   not reported as an `ipv4`).
@@ -258,12 +264,12 @@ of the API calls the plugin uses, and `tests/conftest.py` puts it on
 `sys.path`. The plugin commands are therefore tested against that stub, not
 inside a running Binary Ninja.
 
-`tests/test_api_contract.py` keeps the stub honest: when a Binary Ninja
-installation is found (or `BN_PYTHON_PATH` points at its `python`
-directory), it parses the real Python bindings with `ast`, without importing
-them, and checks the signatures, enum values and re-exports the plugin relies
-on. It has been run against Binary Ninja 6.0.10905; without an installation
-it is skipped.
+`tests/test_api_contract.py` compares the stub with the real API. When a
+Binary Ninja installation is found (or `BN_PYTHON_PATH` points at its
+`python` directory), the test parses the Python bindings with `ast`, without
+importing them, and checks the signatures, enum values and re-exports the
+plugin relies on. It has been run against Binary Ninja 6.0.10905; without an
+installation it is skipped.
 
 The commands CI runs (on Linux and Windows with Python 3.10 to 3.13):
 
