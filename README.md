@@ -9,10 +9,10 @@ no telemetry.
 
 ## Installation
 
-Install it from the Extension Manager (Plugins > Manage Extensions), or clone
-this repository into the Binary Ninja user plugins folder and restart Binary
-Ninja. The plugin needs Python 3.10 or newer and has no third-party
-dependencies.
+Install IOC Harvester from the Extension Manager (Plugins > Manage Extensions),
+or clone or copy this repository into the Binary Ninja user plugins folder and
+restart Binary Ninja. The plugin needs Python 3.10 or newer and has no
+third-party dependencies.
 
 ## Usage
 
@@ -133,8 +133,8 @@ warnings and shown in the report, where the count reads "At least N IOC(s)".
 
 ### JSON
 
-An array of `{"type", "value", "offset", "confidence", "raw"}` objects, where
-`offset` is an integer address. The output is ASCII-only.
+The export is an array of `{"type", "value", "offset", "confidence", "raw"}`
+objects, where `offset` is an integer address. The output is ASCII-only.
 
 ### CSV
 
@@ -145,7 +145,7 @@ them. Control characters other than TAB/CR/LF are replaced with U+FFFD.
 
 ### STIX 2.1
 
-A `bundle` of `indicator` objects with `pattern_type: stix`,
+The export is a `bundle` of `indicator` objects with `pattern_type: stix`,
 `indicator_types: ["unknown"]` (extraction says nothing about intent), an
 integer `confidence` (0-100) and the first address in `description`. Patterns
 use `ipv4-addr`, `ipv6-addr`, `domain-name`, `url`, `email-addr`,
@@ -197,13 +197,13 @@ characters and raises `core.errors.HarvestCancelled` when it returns True;
   confidence of 0.4. URL hosts and e-mail domains are accepted on their
   syntax alone, so a made-up top-level domain after `http://` or `@` is
   reported.
-- A key or path whose last component contains a space is cut there:
-  `HKLM\Software\Vendor (x64)` is reported as
-  `HKEY_LOCAL_MACHINE\Software\Vendor`.
+- `HKLM\Software\Vendor (x64)` is reported as
+  `HKEY_LOCAL_MACHINE\Software\Vendor`, because the last component ends at its
+  first whitespace (see "What is extracted").
 - Only `http`/`https` URLs are recognized. Internationalized domain names are
   recognized only in punycode form.
-- The `ioc_harvester.includeNonPublicIPs` setting filters only the `ipv4` and `ipv6` IOCs.
-  URLs are not filtered by their host: with the setting off,
+- The `ioc_harvester.includeNonPublicIPs` setting filters only the `ipv4` and
+  `ipv6` IOCs. URLs are not filtered by their host: with the setting off,
   `http://127.0.0.1:8080/x` is still reported as a `url` (its bare address is
   not reported as an `ipv4`).
 - The selection scan reads ASCII and UTF-16LE; strings in other encodings are
