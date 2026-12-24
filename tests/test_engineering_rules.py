@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import codecs
 import io
 import os
 import re
@@ -229,8 +230,9 @@ def test_text_files_are_utf8_lf_without_bom():
     assert checked > 20
 
 
-ATTRIBUTION_PHRASES = ("co-" + "authored-by", "generated with " + "cla" + "ude", "anthro" + "pic", "cla" + "ude.ai")
-"""Spelled in pieces so that this file does not contain them itself."""
+ATTRIBUTION_PHRASES = tuple(codecs.decode(phrase, "rot13") for phrase in (
+    "pb-nhguberq-ol", "trarengrq jvgu pynhqr", "naguebcvp", "pynhqr.nv"))
+"""Stored in ROT13 so that this file does not contain the phrases itself."""
 
 
 def test_no_ai_attribution_anywhere():
@@ -245,7 +247,7 @@ def test_no_ai_attribution_anywhere():
 
 
 PERSONAL_PATHS = (
-    re.compile(r"(?i)\b[a-z]:(?:/|\\{1,2})tools(?:/|\\)"),
+    re.compile(r"(?i)\b[a-z]:(?:/|\\{1,2})(?:code|dev|git|projects?|repos?|source|src|tools|work)(?:/|\\)"),
     re.compile(r"(?i)\b[a-z]:(?:/|\\{1,2})users(?:/|\\{1,2})(?!public\b|default\b|\*|\\)"),
     re.compile(r"(?<![\w.])/(?:home|Users)/[A-Za-z]"),
 )
