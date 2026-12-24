@@ -4,7 +4,7 @@
 testpaths = ["tests"]
 addopts = "--import-mode=importlib -q"
 
-# Used by `python -m pytest --cov` when pytest-cov is installed (optional).
+# Read by `python -m coverage run` (the CI command) and by pytest-cov when it is installed.
 [tool.coverage.run]
 source = ["ioc_harvester/core"]
 branch = true

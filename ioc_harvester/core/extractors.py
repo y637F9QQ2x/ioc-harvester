@@ -696,9 +696,9 @@ def _strip_trailing_punct(text: str) -> str:
 
 
 _NEW_TOKEN = r"-[A-Za-z]|%[A-Za-z_]|(?i:HK(?:EY_|LM|CU|CR|CC|U))"
-#: Whitespace followed by something that starts a new token -- a command-line
-#: switch (``/v``, ``-Name``), a drive (``C:``), an environment variable
-#: (``%APPDATA%``) or a registry hive -- means the path ended before it.
+#: Whitespace followed by the start of a new token (a command-line switch such
+#: as ``/v`` or ``-Name``, a drive such as ``C:``, an environment variable such
+#: as ``%APPDATA%``, or a registry hive) means the path ended before it.
 _REGISTRY_STOP_RE = re.compile(r"\s(?=/|[A-Za-z]:|" + _NEW_TOKEN + ")", re.ASCII)
 _WIN_PATH_STOP_RE = re.compile(r"\s(?=" + _NEW_TOKEN + ")", re.ASCII)
 
